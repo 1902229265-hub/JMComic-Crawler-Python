@@ -20,7 +20,7 @@ jobs:
       - name: Generate Xcode project
         run: |
           xcodebuild -version
-          command -v xcodegen || brew install xcodegen
+          command -v xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
           xcodegen generate
       - name: Build for physical iPhone
         run: |
@@ -31,7 +31,7 @@ jobs:
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/PocketJM.app Payload/
           plutil -lint Payload/PocketJM.app/Info.plist
-          lipo -verify_arch arm64 Payload/PocketJM.app/PocketJM
+          lipo Payload/PocketJM.app/PocketJM -verify_arch arm64
           ditto -c -k --keepParent Payload PocketJM-unsigned.ipa
           unzip -tq PocketJM-unsigned.ipa
           shasum -a 256 PocketJM-unsigned.ipa
