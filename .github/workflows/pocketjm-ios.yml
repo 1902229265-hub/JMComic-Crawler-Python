@@ -1,0 +1,43 @@
+name: Pocket JM iOS
+on:
+  push:
+    branches: [pocketjm-ios]
+    paths: ['ios/**', '.github/workflows/pocketjm-ios.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Generate Xcode project
+        run: |
+          xcodebuild -version
+          command -v xcodegen || brew install xcodegen
+          xcodegen generate
+      - name: Build for physical iPhone
+        run: |
+          set -eo pipefail
+          xcodebuild -project PocketJM.xcodeproj -scheme PocketJM -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee build.log
+      - name: Verify and package
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/PocketJM.app Payload/
+          plutil -lint Payload/PocketJM.app/Info.plist
+          lipo -verify_arch arm64 Payload/PocketJM.app/PocketJM
+          ditto -c -k --keepParent Payload PocketJM-unsigned.ipa
+          unzip -tq PocketJM-unsigned.ipa
+          shasum -a 256 PocketJM-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PocketJM-unsigned
+          path: ios/PocketJM-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 3
