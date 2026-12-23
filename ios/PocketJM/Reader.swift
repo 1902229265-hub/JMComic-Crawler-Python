@@ -5,10 +5,54 @@ struct PageView: View {
     let book: Book
     let index: Int
     var cover = false
+    var scale = 1
+    var paint = false
+    var active = false
+    @State private var rendered:UIImage?
+    @State private var comparing = false
+    @State private var processing = false
+    @State private var errorText = ""
+    private var key:String { "\(book.id)-\(index)-\(scale)-\(paint)" }
+    private static let cache:NSCache<NSString,UIImage> = {
+        let c = NSCache<NSString,UIImage>()
+        c.totalCostLimit = 84000000
+        c.countLimit = 3
+        return c
+    }()
     @State private var image: UIImage?
     var body: some View {
         Group {
-            if let image { Image(uiImage:image).resizable().scaledToFit() }
+            if let image {
+                Image(uiImage:comparing ? image : (rendered ?? image)).resizable()
+                    .aspectRatio(image.size.width/image.size.height,contentMode:.fit)
+                    .onLongPressGesture(minimumDuration:0.25,maximumDistance:12,perform:{},onPressingChanged:{ down in
+                        if rendered != nil { comparing = down }
+                    })
+                    .overlay(alignment:.center) {
+                        if processing || comparing || !errorText.isEmpty {
+                            HStack {
+                                if processing { ProgressView().tint(.white) }
+                                Text(comparing ? "原图" : processing ? "AI 正在处理第 \(index+1) 页" : errorText)
+                            }.font(.caption).foregroundStyle(.white).padding(10).background(.black.opacity(0.72),in:Capsule()).allowsHitTesting(false)
+                        }
+                    }
+                    .task(id:key+"-\(active)") {
+                        processing = false; errorText = ""; comparing = false
+                        rendered = Self.cache.object(forKey:key as NSString)
+                        guard active, rendered == nil, paint || scale > 1 else { return }
+                        do {
+                            try await Task.sleep(nanoseconds:300000000)
+                            processing = true
+                            let result = try await Painter.shared.apply(image,scale:scale,color:paint)
+                            try Task.checkCancellation()
+                            rendered = result
+                            Self.cache.setObject(result,forKey:key as NSString,cost:Int(result.size.width*result.size.height*4))
+                            processing = false
+                        } catch {
+                            if !Task.isCancelled { processing = false; errorText = error.localizedDescription }
+                        }
+                    }
+            }
             else { Color.secondary.opacity(0.08).aspectRatio(0.72,contentMode:.fit).overlay(ProgressView()) }
         }.task(id:book.id) {
             let path = book.page(index)
@@ -22,7 +66,7 @@ struct PageView: View {
                 return UIImage(cgImage:img)
             }.value
             if !Task.isCancelled { image = decoded }
-        }.onDisappear { image = nil }
+        }.onDisappear { image = nil; rendered = nil }
     }
 }
 struct Offsets: PreferenceKey {
@@ -35,6 +79,10 @@ struct Reader: View {
     let book: Book
     @AppStorage("night") var night = false
     @State private var current = 0
+    @State private var tools = false
+    @State private var translating = false
+    @AppStorage("readerScale") private var scale = 1
+    @AppStorage("readerColor") private var paint = false
     @State private var clean = false
     @State private var restored = false
     @Environment(\.dismiss) var dismiss
@@ -44,7 +92,7 @@ struct Reader: View {
                 ScrollView {
                     LazyVStack(spacing:0) {
                         ForEach(0..<book.count,id:\.self) { i in
-                            PageView(book:book,index:i)
+                            PageView(book:book,index:i,scale:scale,paint:paint,active:current == i && !tools && !translating)
                                 .background(GeometryReader { g in
                                     Color.clear.preference(key:Offsets.self,value:[i:g.frame(in:.named("pages")).minY])
                                 }).id(i)
@@ -73,7 +121,16 @@ struct Reader: View {
                             Spacer()
                             Text(book.title).lineLimit(1)
                             Spacer()
-                            Button { night.toggle() } label: { Image(systemName:night ? "sun.max":"moon") }
+                            Menu {
+                                Button { tools = true } label: { Label("阅读设置 · AI 超分与上色",systemImage:"slider.horizontal.3") }
+                                if #available(iOS 18.0,*) {
+                                    Button { translating = true } label: { Label("翻译当前页",systemImage:"character.bubble") }
+                                } else { Text("翻译需要 iOS 18 或更高版本") }
+                                Button { night.toggle() } label: { Label(night ? "日间阅读" : "夜间阅读",systemImage:night ? "sun.max":"moon") }
+                                if paint || scale > 1 {
+                                    Button("恢复原图") { paint = false; scale = 1 }
+                                }
+                            } label: { Image(systemName:"ellipsis.circle").font(.title2).frame(width:44,height:44) }.accessibilityLabel("阅读设置")
                         }.padding().background(.regularMaterial)
                         Spacer()
                         HStack {
@@ -92,5 +149,7 @@ struct Reader: View {
             }
         }.background(night ? Color.black : Color(uiColor:.systemBackground))
         .preferredColorScheme(night ? .dark : nil).statusBarHidden(clean)
+        .sheet(isPresented:$tools) { ReadingTools(scale:$scale,paint:$paint,night:$night) }
+        .sheet(isPresented:$translating) { if #available(iOS 18.0,*) { PageTranslation(url:book.page(current)) } }
     }
 }

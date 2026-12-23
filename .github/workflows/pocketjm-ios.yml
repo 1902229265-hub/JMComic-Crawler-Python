@@ -80,8 +80,11 @@ jobs:
           app=app.pocketjm.reader
           xcrun simctl install "$SIM_ID" sim/Build/Products/Debug-iphonesimulator/PocketJM.app
           folder=$(xcrun simctl get_app_container "$SIM_ID" "$app" data)
+          mkdir -p "$folder/Documents"
+          curl --retry 3 -fsSL --max-time 180 'https://huggingface.co/deepghs/imgutils-models/resolve/main/real_esrgan/RealESRGAN_x4plus_anime_6B.onnx' -o "$folder/Documents/scale.onnx"
+          curl --retry 3 -fsSL --max-time 180 'https://huggingface.co/Faridzar/manga-colorization-v2-onnx/resolve/main/manga-colorize-fp16.onnx' -o "$folder/Documents/paint.onnx"
           xcrun simctl launch --stdout="$RUNNER_TEMP/run.out" --stderr="$RUNNER_TEMP/run.err" "$SIM_ID" "$app" --pocket-smoke
-          for i in {1..60}; do
+          for i in {1..110}; do
             test -f "$folder/Documents/smoke.txt" && break
             sleep 2
           done

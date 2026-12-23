@@ -40,7 +40,7 @@ enum LocalEngine {
     #if targetEnvironment(simulator)
     static func smoke() {
         guard ProcessInfo.processInfo.arguments.contains("--pocket-smoke") else {return}
-        DispatchQueue.global().async {
+        Task.detached {
             let fm = FileManager.default
             let dest = fm.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("smoke.txt")
             var status = "FAIL"
@@ -50,11 +50,23 @@ enum LocalEngine {
                     defer { try? fm.removeItem(at:b.folder) }
                     guard PJTotal() == 3, PJCount() == 3, PJLimit() == (mode == 0 ? 4 : mode), b.count == 3, Shelf.all().contains(where:{$0.id == b.id}),
                           UIImage(contentsOfFile:b.page(2).path) != nil else { throw Issue("sample invalid") }
+                    if mode == 0, let input = UIImage(contentsOfFile:b.page(0).path) {
+                        for model in Weights.allCases {
+                            let file = dest.deletingLastPathComponent().appendingPathComponent(model.rawValue+".onnx")
+                            try model.install(file)
+                            let factor = model == .scale ? 2 : 1
+                            let output = try await Painter.shared.apply(input,scale:factor,color:model == .paint)
+                            guard output.size.width == input.size.width * CGFloat(factor),
+                                  let pixels = output.pngData(), pixels.count > 300 else { throw Issue("Invalid AI output") }
+                            print("Verified",model.rawValue,output.size,pixels.count)
+                            try await Painter.shared.remove(model)
+                        }
+                    }
                     let pdf = try b.pdf()
                     guard CGPDFDocument(pdf as CFURL)?.numberOfPages == 3 else { throw Issue("pdf invalid") }
                     try? fm.removeItem(at:pdf)
                 }
-                status = "PASS: 2 x 3 pages + bookshelf + PDF"
+                status = "PASS: 2 x 3 pages + bookshelf + PDF + SR + color"
             } catch { status = "FAIL "+error.localizedDescription }
             try? status.write(to:dest,atomically:true,encoding:.utf8)
         }
