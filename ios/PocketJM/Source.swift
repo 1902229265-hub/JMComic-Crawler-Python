@@ -7,13 +7,13 @@ private struct EngineResult: Decodable {
 }
 
 enum LocalEngine {
-    static func download(_ code:String) throws -> Book {
+    static func download(_ code:String, mode:Int32 = 0) throws -> Book {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at:dir,withIntermediateDirectories:true)
         defer { try? fm.removeItem(at:dir) }
         try Task.checkCancellation()
-        let raw = PJRun(code,dir.path)
+        let raw = PJRun(code,dir.path,mode)
         try Task.checkCancellation()
         let result = try JSONDecoder().decode(EngineResult.self,from:Data(raw.utf8))
         if let error = result.error { throw Issue(error) }
@@ -45,10 +45,10 @@ enum LocalEngine {
             let dest = fm.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("smoke.txt")
             var status = "FAIL"
             do {
-                for _ in 0..<2 {
-                    let b = try download("sample")
+                for mode:Int32 in [0,16] {
+                    let b = try download("sample",mode:mode)
                     defer { try? fm.removeItem(at:b.folder) }
-                    guard b.count == 3, Shelf.all().contains(where:{$0.id == b.id}),
+                    guard PJTotal() == 3, PJCount() == 3, PJLimit() == (mode == 0 ? 4 : mode), b.count == 3, Shelf.all().contains(where:{$0.id == b.id}),
                           UIImage(contentsOfFile:b.page(2).path) != nil else { throw Issue("sample invalid") }
                     let pdf = try b.pdf()
                     guard CGPDFDocument(pdf as CFURL)?.numberOfPages == 3 else { throw Issue("pdf invalid") }
@@ -64,7 +64,31 @@ enum LocalEngine {
 
 struct AddOnline: View {
     @State private var code = ""
-    @State private var progress = 0
+    @AppStorage("downloadMode") private var mode = 0
+    @AppStorage("lastSpeed") private var lastSpeed = ""
+    @State private var started = 0.0
+    @State private var samples: [(time:Double, bytes:Double, pages:Int)] = []
+    @State private var details = ""
+
+    func refresh() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - started
+        let n = Int(PJCount()), total = Int(PJTotal())
+        let bytes = Double(PJBytes())
+        guard PJLimit() > 0, elapsed > 0.5 else { return }
+        samples.append((now,bytes,n))
+        while samples.count > 2 && now - samples[1].time >= 5 { samples.removeFirst() }
+        let first = samples[0]
+        let dt = max(0.01,now - first.time)
+        let rate = Double(n - first.pages) / dt
+        let mb = (bytes - first.bytes) / dt / 1_000_000
+        let count = total >= n && total > 0 ? "\(n) / \(total)" : "\(n)"
+        status = "已下载 \(count) 页 · 并发上限 \(PJLimit())"
+        details = String(format:"%.2f MB/s · %.1f 页/秒 · 已用 %d 秒",mb,rate,Int(elapsed))
+        if total > n && n >= 3 && rate > 0 {
+            details += "\n预计还需 \(Int(ceil(Double(total-n)/rate))) 秒"
+        }
+    }
     @State private var status = ""
     @State private var stopping = false
     @State private var job:Task<Book,Error>?
@@ -82,15 +106,20 @@ struct AddOnline: View {
     func run() {
         guard let id = Routes.validNumber(code) else {status = "请输入 1 至 9 位作品编号";return}
         editing = false
-        progress = 0
+        started = ProcessInfo.processInfo.systemUptime
+        samples = [(started,0,0)]
+        details = ""
+        let selected = Int32(mode)
         stopping = false
         status = "正在获取作品…"
-        let work = Task.detached(priority:.userInitiated) { try LocalEngine.download(id) }
+        let work = Task.detached(priority:.userInitiated) { try LocalEngine.download(id,mode:selected) }
         job = work
         Task { @MainActor in
             defer { job = nil; stopping = false }
             do {
                 let book = try await work.value
+                let seconds = max(0.01, ProcessInfo.processInfo.systemUptime - started)
+                lastSpeed = String(format:"上次完成 %d 页 · %.1f 秒 · 平均 %.2f 页/秒",book.count,seconds,Double(book.count)/seconds)
                 completed(book)
                 dismiss()
             } catch {
@@ -105,12 +134,21 @@ struct AddOnline: View {
                 Section {
                     TextField("输入作品编号",text:$code).keyboardType(.numberPad)
                         .focused($editing).font(.title2.monospacedDigit()).disabled(job != nil)
+                    Picker("下载并发",selection:$mode) {
+                        Text("自动（推荐）").tag(0)
+                        ForEach([2,4,8,12,16],id:\.self) { value in
+                            Text("\(value) 页").tag(value)
+                        }
+                    }.disabled(job != nil)
                     Button { if job != nil { stop() } else { run() } } label: {
                         HStack {
                             if job != nil { ProgressView() }
                             Text(job == nil ? "下载到书架" : "停止下载")
                         }.frame(maxWidth:.infinity)
                     }.buttonStyle(.borderedProminent).disabled(stopping || (job == nil && code.isEmpty))
+                    if job != nil && !stopping && !details.isEmpty {
+                        Text(details).font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                    }
                     if !status.isEmpty {
                         Text(status).font(.callout).textSelection(.enabled)
                     }
@@ -118,6 +156,8 @@ struct AddOnline: View {
                     Text("下载时请保持应用在前台。仅保存你有权下载的作品。")
                 }
                 Section {
+                    if !lastSpeed.isEmpty { Text(lastSpeed).monospacedDigit() }
+                    Text("自动模式根据速度和网络错误在 2–10 页之间调整。高并发可能增加发热和内存占用。")
                     Label("本机运行 · jmcomic 2.7.16",systemImage:"iphone")
                     Text("下载完成后可离线阅读，也可在书架菜单导出 PDF。").foregroundStyle(.secondary)
                 }.font(.footnote)
@@ -129,8 +169,7 @@ struct AddOnline: View {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds:400000000)
                     if job != nil && !stopping {
-                        let n = Int(PJCount())
-                        if n > progress {progress = n; status = "已下载 \(n) 页"}
+                        refresh()
                     }
                 }
             }

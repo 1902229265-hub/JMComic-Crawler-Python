@@ -7,7 +7,18 @@
 #include <stdatomic.h>
 
 static atomic_bool stopped;
-static atomic_int pageCount;
+static atomic_int pageCount, pageTotal, workerLimit;
+static atomic_llong received;
+int PJTotal(void) {return atomic_load(&pageTotal);}
+int PJLimit(void) {return atomic_load(&workerLimit);}
+long long PJBytes(void) {return atomic_load(&received);}
+static PyObject *stats(PyObject *s,PyObject *args) {
+    int total,limit;
+    if (!PyArg_ParseTuple(args,"ii",&total,&limit)) return NULL;
+    atomic_store(&pageTotal,total);
+    atomic_store(&workerLimit,limit);
+    Py_RETURN_NONE;
+}
 static NSURLSession *transport;
 void PJCancel(void) {
     atomic_store(&stopped,true);
@@ -57,6 +68,7 @@ static PyObject *httpCall(PyObject *s,PyObject *args) {
             PyObject *detail=Py_BuildValue("(is)",(int)(problem ? problem.code : -1103),"transport");
             PyErr_SetObject(PyExc_OSError,detail);Py_DECREF(detail);return NULL;
         }
+        atomic_fetch_add(&received,(long long)data.length);
         NSMutableDictionary *cookies=[NSMutableDictionary dictionary];
         for (NSHTTPCookie *c in [NSHTTPCookie cookiesWithResponseHeaderFields:resp.allHeaderFields forURL:resp.URL]) cookies[c.name]=c.value;
         NSDictionary *meta=@{@"url":resp.URL.absoluteString,@"status":@(resp.statusCode),@"headers":resp.allHeaderFields,@"cookies":cookies};
@@ -87,8 +99,16 @@ static PyObject *render(PyObject *s,PyObject *args) {
         UIImage *image=[UIImage imageWithData:[NSData dataWithBytes:src length:len]];
         NSArray *ops=[NSJSONSerialization JSONObjectWithData:[@(plan) dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
         if (!image || !ops) return fail("Invalid image");
+        static dispatch_semaphore_t slots;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{slots=dispatch_semaphore_create(2);});
+        NSString *destination=@(path);
+        BOOL saved=NO;
+        Py_BEGIN_ALLOW_THREADS
+        dispatch_semaphore_wait(slots,DISPATCH_TIME_FOREVER);
+        @autoreleasepool {
         NSData *result;
-        if (!ops.count) result=UIImagePNGRepresentation(image);
+        if (!ops.count) result=[NSData dataWithBytes:src length:len];
         else {
             UIGraphicsImageRendererFormat *format=[UIGraphicsImageRendererFormat defaultFormat];
             format.scale=1;format.opaque=YES;
@@ -105,7 +125,11 @@ static PyObject *render(PyObject *s,PyObject *args) {
                 }
             }];
         }
-        if (![result writeToFile:@(path) atomically:YES]) return fail("Image write failed");
+        saved=[result writeToFile:destination atomically:YES];
+        }
+        dispatch_semaphore_signal(slots);
+        Py_END_ALLOW_THREADS
+        if (!saved) return fail("Image write failed");
         Py_RETURN_NONE;
     }
 }
@@ -123,7 +147,7 @@ static PyMethodDef methods[]={
     {"http",httpCall,METH_VARARGS,NULL},{"aes",aes,METH_VARARGS,NULL},
     {"dimensions",dimensions,METH_VARARGS,NULL},{"render",render,METH_VARARGS,NULL},
     {"sample",sample,METH_NOARGS,NULL},{"cancelled",cancelled,METH_NOARGS,NULL},
-    {"progress",progress,METH_NOARGS,NULL},{NULL,NULL,0,NULL}};
+    {"stats",stats,METH_VARARGS,NULL},{"progress",progress,METH_NOARGS,NULL},{NULL,NULL,0,NULL}};
 static struct PyModuleDef module={PyModuleDef_HEAD_INIT,"_pocket",NULL,-1,methods};
 static PyObject *makePocket(void){return PyModule_Create(&module);}
 
@@ -153,10 +177,12 @@ static NSString *startEngine(void) {
     PyEval_SaveThread();
     return nil;
 }
-NSString *PJRun(NSString *code,NSString *directory) {
+NSString *PJRun(NSString *code,NSString *directory,int mode) {
     @synchronized ([NSBundle mainBundle]) {
         atomic_store(&stopped,false);atomic_store(&pageCount,0);
+        atomic_store(&received,0);atomic_store(&pageTotal,0);atomic_store(&workerLimit,0);
         NSURLSessionConfiguration *config=NSURLSessionConfiguration.ephemeralSessionConfiguration;
+        config.HTTPMaximumConnectionsPerHost=mode>0 ? MIN(mode,16) : 10;
         config.timeoutIntervalForRequest=20;
         config.timeoutIntervalForResource=45;
         config.HTTPShouldSetCookies=NO;
@@ -166,7 +192,7 @@ NSString *PJRun(NSString *code,NSString *directory) {
         if (failure) return [NSString stringWithFormat:@"{\"error\":\"%@\"}",failure];
         PyGILState_STATE state=PyGILState_Ensure();
         PyObject *engine=PyImport_ImportModule("pocket");
-        PyObject *value=engine ? PyObject_CallMethod(engine,"run","ss",code.UTF8String,directory.fileSystemRepresentation):NULL;
+        PyObject *value=engine ? PyObject_CallMethod(engine,"run","ssi",code.UTF8String,directory.fileSystemRepresentation,mode):NULL;
         NSString *answer=@"{\"error\":\"Python 模块载入失败\"}";
         if (value && PyUnicode_Check(value)) answer=[NSString stringWithUTF8String:PyUnicode_AsUTF8(value)];
         if (PyErr_Occurred()) {

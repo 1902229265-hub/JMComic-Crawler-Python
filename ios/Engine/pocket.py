@@ -1,4 +1,4 @@
-import json,os,threading
+import json,os,threading,time
 from pathlib import Path
 from urllib.parse import urlencode,urlsplit
 import _pocket
@@ -11,6 +11,57 @@ blocked=threading.Event()
 errors=[]
 written=0
 lock=threading.Lock()
+
+class Window:
+    """Gate page workers, sampling whole batches to avoid reacting to single pages."""
+    def __init__(self,mode):
+        self.auto=mode==0
+        self.limit=mode or 4
+        self.cv=threading.Condition()
+        self.active=self.count=0
+        self.start=self.rate=0
+        self.cool=0
+
+    def enter(self):
+        with self.cv:
+            while self.active>=self.limit:
+                if blocked.is_set() or _pocket.cancelled():raise RuntimeError('stopped')
+                self.cv.wait(.2)
+            if blocked.is_set() or _pocket.cancelled():raise RuntimeError('stopped')
+            if not self.start:self.start=time.monotonic()
+            self.active+=1
+
+    def reduce(self):
+        with self.cv:
+            if self.auto:
+                self.limit=max(2,self.limit//2)
+                self.cool=2
+                self.start=time.monotonic()
+                self.rate=self.count=0
+                _pocket.stats(total,self.limit)
+
+    def leave(self,ok):
+        with self.cv:
+            self.active-=1
+            if ok and self.auto:
+                self.count+=1
+                if self.count>=2*self.limit:
+                    now=time.monotonic()
+                    rate=self.count/max(.001,now-self.start)
+                    if self.cool:self.cool-=1
+                    elif self.rate and rate<.82*self.rate:
+                        self.limit=max(2,self.limit-2)
+                        self.cool=1
+                    elif rate>=1.04*self.rate:
+                        self.limit=min(10,self.limit+2)
+                    self.rate=rate
+                    self.start=now
+                    self.count=0
+                    _pocket.stats(total,self.limit)
+            self.cv.notify_all()
+
+total=0
+window=Window(0)
 
 class Reply:
     def __init__(self,raw,info):
@@ -45,8 +96,10 @@ class AppleHTTP(Postman):
         try:
             reply=Reply(*_pocket.http(method,url,json.dumps(headers),body))
         except OSError as e:
+            window.reduce()
             errors.append(stage+' · 网络错误 '+str(e.errno or ''))
             raise
+        if reply.status_code>=500:window.reduce()
         if reply.status_code>=400:
             errors.append(stage+' · HTTP '+str(reply.status_code))
             if reply.status_code in (401,403,429,451):
@@ -57,7 +110,23 @@ class AppleHTTP(Postman):
 Postmans.register(AppleHTTP)
 
 class Progress(jm.JmDownloader):
+    def before_album(self,album):
+        global total
+        super().before_album(album)
+        total=album.page_count or 0
+        _pocket.stats(total,window.limit)
+
     def download_by_image_detail(self,image):
+        window.enter()
+        ok=False
+        try:
+            result=self.save_page(image)
+            ok=True
+            return result
+        finally:
+            window.leave(ok)
+
+    def save_page(self,image):
         global written
         if blocked.is_set() or _pocket.cancelled():raise RuntimeError('stopped')
         result=super().download_by_image_detail(image)
@@ -82,8 +151,11 @@ def fixture(opt):
             jm.JmImageTool.decode_and_save(0,source,path)
     opt.build_jm_client=lambda *a,**kw:Local()
 
-def run(code,directory):
-    global written
+def run(code,directory,mode=0):
+    global written,window,total
+    if mode not in (0,2,4,8,12,16):mode=0
+    window=Window(mode)
+    total=0
     written=0
     errors.clear()
     blocked.clear()
@@ -93,7 +165,7 @@ def run(code,directory):
         if not test and not (code.isascii() and code.isdigit() and 1<=len(code)<=9 and not code.startswith('0')): raise ValueError('bad id')
         opt=jm.JmOption.construct({'log':False,'dir_rule':{'base_dir':str(root),'rule':'Bd / Pid'},
           'client':{'impl':'api','postman':{'type':'apple'},'retry_times':1},
-          'download':{'threading':{'photo':1,'image':2}}})
+          'download':{'threading':{'photo':1,'image':mode or 10}}})
         if test:fixture(opt)
         result=jm.download_album('1' if test else code,option=opt,downloader=Progress,login=False)
         if blocked.is_set() or _pocket.cancelled():raise RuntimeError()
