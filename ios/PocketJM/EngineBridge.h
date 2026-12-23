@@ -7,3 +7,9 @@ FOUNDATION_EXPORT long long PJBytes(void);
 FOUNDATION_EXPORT void PJCancel(void);
 FOUNDATION_EXPORT int PJCount(void);
 NS_ASSUME_NONNULL_END
+NS_ASSUME_NONNULL_BEGIN
+@interface PJModel : NSObject
+- (nullable instancetype)initWithPath:(NSString *)path error:(NSError **)error;
+- (nullable NSData *)infer:(NSMutableData *)data width:(NSInteger)w height:(NSInteger)h channels:(NSInteger)c error:(NSError **)error;
+@end
+NS_ASSUME_NONNULL_END

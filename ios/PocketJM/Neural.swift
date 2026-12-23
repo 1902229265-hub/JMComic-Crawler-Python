@@ -1,11 +1,5 @@
 import UIKit
 import CryptoKit
-#if canImport(onnxruntime_objc)
-import onnxruntime_objc
-#else
-import OnnxRuntimeBindings
-#endif
-
 enum Weights: String, CaseIterable {
     case scale, paint
     var url: URL {
@@ -40,17 +34,9 @@ enum Weights: String, CaseIterable {
 }
 
 private final class Network {
-    let env: ORTEnv
-    let session: ORTSession
-    let input: String
-    let output: String
+    let model: PJModel
     init(_ weights:Weights) throws {
-        let e = try ORTEnv(loggingLevel:.error)
-        let options = try ORTSessionOptions()
-        try options.setIntraOpNumThreads(3)
-        let s = try ORTSession(env:e,modelPath:weights.file.path,sessionOptions:options)
-        guard let a = try s.inputNames().first, let b = try s.outputNames().first else { throw Issue("模型不兼容") }
-        env = e; session = s; input = a; output = b
+        model = try PJModel(path:weights.file.path)
     }
     func process(_ img:UIImage, w:Int, h:Int, paint:Bool) throws -> UIImage {
         guard let cg = img.cgImage else { throw Issue("图片无法读取") }
@@ -68,10 +54,8 @@ private final class Network {
             if paint { floats[i] = 0.299*r + 0.587*g + 0.114*b }
             else { floats[i] = r; floats[n+i] = g; floats[2*n+i] = b }
         }
-        let tensor = try ORTValue(tensorData:buffer,elementType:.float,shape:[1,c,h,w].map{NSNumber(value:$0)})
-        let result = try session.run(withInputs:[input:tensor],outputNames:[output],runOptions:nil)
-        guard let value = result[output] else { throw Issue("模型没有返回图像") }
-        let data = try value.tensorData()
+        let data = try model.infer(buffer,width:w,height:h,channels:c) as NSData
+        defer { withExtendedLifetime(data) {} }
         let factor = paint ? 1 : 4
         let m = n*factor*factor
         guard data.length == m*12, let dst = CGContext(data:nil,width:w*factor,height:h*factor,bitsPerComponent:8,bytesPerRow:w*factor*4,space:space,bitmapInfo:format), let ptr = dst.data else { throw Issue("模型输出尺寸异常") }

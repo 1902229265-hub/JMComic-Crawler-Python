@@ -68,9 +68,21 @@ jobs:
             fi
           fi
           command -v xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          curl -fLsS --retry 3 --max-time 240 https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.22.0/microsoft.ml.onnxruntime.1.22.0.nupkg -o ort.zip
+          mkdir -p OrtHeaders
+          unzip -q ort.zip -d "$RUNNER_TEMP/ort"
+          find "$RUNNER_TEMP/ort" -iname "*.zip" -exec unzip -qo {} -d "$RUNNER_TEMP/ort/expanded" \;
+          framework=$(find "$RUNNER_TEMP/ort" -type d -name onnxruntime.xcframework | head -1)
+          if [ -z "$framework" ]; then
+            find "$RUNNER_TEMP/ort" -iname '*ios*' -o -iname '*xcframework*'
+            exit 1
+          fi
+          cp -R "$framework" .
+          header=$(find "$RUNNER_TEMP/ort" -name onnxruntime_c_api.h | head -1)
+          cp "$(dirname "$header")"/*.h OrtHeaders/
+          test -f OrtHeaders/onnxruntime_c_api.h
+          cp "$(find "$RUNNER_TEMP/ort" -iname "LICENSE*" -type f | head -1)" PocketJM/ORT-License.txt
           xcodegen generate
-          export COCOAPODS_DISABLE_STATS=true
-          pod install || (sleep 6 && pod install)
       - name: Boot local test simulator
         run: |
           set -eo pipefail
@@ -81,11 +93,11 @@ jobs:
       - name: Build for physical iPhone
         run: |
           set -eo pipefail
-          xcodebuild -workspace PocketJM.xcworkspace -scheme PocketJM -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee build.log
+          xcodebuild -project PocketJM.xcodeproj -scheme PocketJM -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee build.log
       - name: Run offline CPython integration on iOS
         run: |
           set -eo pipefail
-          xcodebuild -workspace PocketJM.xcworkspace -scheme PocketJM -configuration Debug -destination "id=$SIM_ID" -derivedDataPath sim ONLY_ACTIVE_ARCH=YES build | tee sim.log
+          xcodebuild -project PocketJM.xcodeproj -scheme PocketJM -configuration Debug -destination "id=$SIM_ID" -derivedDataPath sim ONLY_ACTIVE_ARCH=YES build | tee sim.log
           xcrun simctl bootstatus "$SIM_ID" -b
           app=app.pocketjm.reader
           xcrun simctl install "$SIM_ID" sim/Build/Products/Debug-iphonesimulator/PocketJM.app
