@@ -53,19 +53,31 @@ enum LocalEngine {
                     if mode == 0 {
                         let fmt = UIGraphicsImageRendererFormat()
                         fmt.scale = 1
-                        let input = UIGraphicsImageRenderer(size:CGSize(width:320,height:448),format:fmt).image { context in
+                        let input = UIGraphicsImageRenderer(size:CGSize(width:160,height:224),format:fmt).image { context in
                             UIColor.white.setFill()
-                            context.fill(CGRect(x:0,y:0,width:320,height:448))
+                            context.fill(CGRect(x:0,y:0,width:160,height:224))
                             UIColor.black.setStroke()
                             for i in 1...12 {
-                                let path = UIBezierPath(ovalIn:CGRect(x:i*7,y:i*11,width:180,height:240))
+                                let path = UIBezierPath(ovalIn:CGRect(x:i*7,y:i*11,width:85,height:90))
                                 path.lineWidth = 2
                                 path.stroke()
                             }
                         }
+                        let docs = dest.deletingLastPathComponent()
+                        let full = ProcessInfo.processInfo.arguments.contains("--full")
+                        guard Weights.scale.bundled == full && Weights.paint.bundled == full else { throw Issue("Bundle mismatch") }
+                        if !full {
+                            let invalid = docs.appendingPathComponent("invalid.onnx")
+                            try Data("broken".utf8).write(to:invalid)
+                            guard (try? ModelImport.read(invalid)) == nil else { throw Issue("Accepted invalid weights") }
+                            let single = try ModelImport.read(docs.appendingPathComponent("scale.onnx"))
+                            guard single == Set([Weights.scale]), Weights.scale.ready else { throw Issue("ONNX import failed") }
+                            try await Painter.shared.remove(.scale)
+                            let both = try ModelImport.read(docs.appendingPathComponent("models.zip"))
+                            guard both == Set([Weights.scale,.paint]), Weights.scale.ready, Weights.paint.ready else { throw Issue("ZIP import failed") }
+                        }
                         for model in [Weights.lite, .scale, .paint] {
-                            let file = dest.deletingLastPathComponent().appendingPathComponent(model.rawValue+".onnx")
-                            if model != .lite { try model.install(file) }
+                            guard model.ready else {throw Issue("Missing model")}
                             let factor = model == .paint ? 1 : 2
                             let started = ProcessInfo.processInfo.systemUptime
                             let output = try await Painter.shared.apply(input,scale:factor,color:model == .paint,fast:model != .scale)

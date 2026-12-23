@@ -31,11 +31,29 @@ struct ReadingTools: View {
     @State private var installed = Set(Weights.allCases.filter{$0.ready})
     @State private var busy:Weights?
     @State private var importing = false
-    @State private var chosen = Weights.scale
+    @State private var checking = false
+    @State private var notice = ""
+    @State private var showNotice = false
+    func picked(_ url:URL?) {
+        importing = false
+        guard let url else { return }
+        checking = true
+        Task {
+            defer { checking = false; showNotice = true }
+            do {
+                let models = try await Task.detached(priority:.userInitiated) { try ModelImport.read(url) }.value
+                installed.formUnion(models)
+                notice = models.map{$0 == .paint ? "自动上色" : "精细超分"}.sorted().joined(separator:"、") + "已就绪，请在上方开启。"
+            } catch {
+                installed = Set(Weights.allCases.filter{$0.ready})
+                notice = error.localizedDescription
+            }
+        }
+    }
     @State private var message = ""
     @State private var task:Task<Void,Never>?
-    func load(_ w:Weights, file:URL? = nil) {
-        busy = w; message = file == nil ? "正在连接模型站…" : "正在校验文件…"
+    func load(_ w:Weights) {
+        busy = w; message = "正在连接模型站…"
         bytes = 0
         let ticket = UUID()
         downloadID = ticket
@@ -51,11 +69,6 @@ struct ReadingTools: View {
             defer { busy = nil; task = nil }
             do {
                 let job = Task.detached {
-                    if let url = file {
-                        let access = url.startAccessingSecurityScopedResource()
-                        defer { if access { url.stopAccessingSecurityScopedResource() } }
-                        try w.install(url)
-                    } else {
                         let config = URLSessionConfiguration.ephemeral
                         config.timeoutIntervalForRequest = 18
                         config.timeoutIntervalForResource = 150
@@ -65,7 +78,6 @@ struct ReadingTools: View {
                         defer { try? FileManager.default.removeItem(at:temp) }
                         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Issue("模型下载失败，请从文件导入") }
                         try w.install(temp)
-                    }
                 }
                 try await withTaskCancellationHandler(operation:{ try await job.value },onCancel:{ job.cancel() })
                 installed.insert(w)
@@ -120,6 +132,17 @@ struct ReadingTools: View {
     var body:some View {
         NavigationStack {
             Form {
+                Section {
+                    if installed.contains(.scale) && installed.contains(.paint) {
+                        Label("全部模型已就绪 · 可离线使用",systemImage:"checkmark.circle.fill").foregroundStyle(.teal)
+                    } else {
+                        Button { importing = true } label: {
+                            Label("从文件导入模型 ZIP 或 ONNX",systemImage:"folder.badge.plus")
+                                .frame(maxWidth:.infinity,minHeight:38)
+                        }.buttonStyle(.borderedProminent).disabled(busy != nil || checking)
+                    }
+                    if checking { ProgressView("正在校验模型文件…") }
+                }
                 Section { panel.listRowInsets(EdgeInsets()).listRowBackground(Color.clear) }
                 Section {
                     ForEach([Weights.paint, .scale],id:\.self) { w in
@@ -129,7 +152,9 @@ struct ReadingTools: View {
                                 Text(w == .scale ? "Real-ESRGAN Anime 6B" : "Manga Colorization V2").font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            if installed.contains(w) {
+                            if w.bundled {
+                                Label("已内置",systemImage:"checkmark.circle.fill").foregroundStyle(.teal)
+                            } else if installed.contains(w) {
                                 Menu {
                                     Button("移除模型",role:.destructive) {
                                         if w == .scale { fast = true } else { paint = false }
@@ -147,7 +172,6 @@ struct ReadingTools: View {
                             } else {
                                 Menu {
                                     Button("下载并开启"){load(w)}
-                                    Button("从文件导入"){chosen = w; importing = true}
                                     ShareLink(item:w.url){Label("分享模型链接",systemImage:"square.and.arrow.up")}
                                 } label: { Label("获取",systemImage:"arrow.down.circle") }.disabled(busy != nil)
                             }
@@ -155,19 +179,18 @@ struct ReadingTools: View {
                     }
 
                 } header:{Text("本机模型")} footer:{
-                    Text("模型来自 Hugging Face，建议使用 Wi-Fi。首次获取后可离线处理，不上传漫画。大图可能耗时较长。")
+                    Text("所有图像处理都在本机完成。内置模型无需导入，精细模式处理较慢。")
                 }
                 Section("翻译") {
                     Text("点阅读页右上角的文字气泡图标（iOS 18 起）。通过系统文字识别和翻译生成简中对照，可能需要下载系统语言包。").font(.footnote)
                 }
-            }.scrollContentBackground(.hidden)
+            }.disabled(checking).scrollContentBackground(.hidden)
                 .background(LinearGradient(colors:[Color.mint.opacity(0.22),Color.clear,Color.teal.opacity(0.14)],startPoint:.topLeading,endPoint:.bottomTrailing).ignoresSafeArea())
                 .navigationTitle("阅读设置").navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("完成"){dismiss()}.disabled(busy != nil) }
-        }.modifier(Frost()).interactiveDismissDisabled(busy != nil)
-        .fileImporter(isPresented:$importing,allowedContentTypes:[.data]) { result in
-            if case .success(let file) = result { load(chosen,file:file) }
-        }
+            .toolbar { Button("完成"){dismiss()}.disabled(busy != nil || checking) }
+        }.modifier(Frost()).interactiveDismissDisabled(busy != nil || checking)
+        .sheet(isPresented:$importing) { ModelPicker(result:picked) }
+        .alert("模型导入",isPresented:$showNotice) { Button("知道了") {} } message: {Text(notice)}
     }
 }
 

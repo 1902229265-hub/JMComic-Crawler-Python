@@ -14,19 +14,26 @@ enum Weights: String, CaseIterable {
         "39660d0047ea6f1a0ddee6aa89054997f95ea566f4d56ff762f66dbcf1a1a7ef"
     }
     var title: String { self == .scale ? "精细超分 · 17.9 MB" : "上色 · 61.7 MB" }
+    var resource:URL { Bundle.main.bundleURL.appendingPathComponent(rawValue+".onnx") }
+    var bundled:Bool { self == .lite || FileManager.default.fileExists(atPath:resource.path) }
     var file: URL {
         if self == .lite { return Bundle.main.bundleURL.appendingPathComponent("PocketLite.onnx") }
+        if bundled {return resource}
         return FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
             .appendingPathComponent("Models").appendingPathComponent(rawValue+".onnx")
     }
     var ready: Bool { FileManager.default.fileExists(atPath:file.path) }
     func install(_ src: URL) throws {
-        guard self != .lite else { throw Issue("内置模型无需安装") }
+        guard !bundled else { throw Issue("内置模型无需安装") }
         let size = try src.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
         guard size > 0, size <= (self == .scale ? 100000000 : 150000000) else { throw Issue("文件大小异常") }
         let data = try Data(contentsOf:src,options:.mappedIfSafe)
         let sha = SHA256.hash(data:data).map{String(format:"%02x",$0)}.joined()
         guard sha == digest else { throw Issue("校验失败，请使用指定版本的 ONNX 文件") }
+        try saveVerified(data)
+    }
+    func saveVerified(_ data:Data) throws {
+        guard !bundled else { return }
         try Task.checkCancellation()
         var folder = file.deletingLastPathComponent()
         try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
@@ -81,7 +88,7 @@ actor Painter {
     static let shared = Painter()
     private var nets = [Weights:Network]()
     func remove(_ w:Weights) throws {
-        guard w != .lite else { return }
+        guard !w.bundled else { nets[w] = nil; return }
         nets[w] = nil
         try FileManager.default.removeItem(at:w.file)
     }
