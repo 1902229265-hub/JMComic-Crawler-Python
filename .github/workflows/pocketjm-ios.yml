@@ -17,6 +17,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Test automatic route selection
+        run: |
+          swiftc -parse-as-library -D ROUTE_TEST PocketJM/Routes.swift -o "$RUNNER_TEMP/routes"
+          "$RUNNER_TEMP/routes"
+          if grep -F "站点首页" PocketJM/Source.swift; then exit 1; fi
       - name: Generate Xcode project
         run: |
           xcodebuild -version
