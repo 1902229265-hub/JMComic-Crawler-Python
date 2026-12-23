@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   ipa:
-    runs-on: macos-26-intel
+    runs-on: macos-15
     timeout-minutes: 40
     defaults:
       run:
@@ -28,12 +28,20 @@ jobs:
           python3 Engine/prepare.py
           python3 - <<'PYTHON'
           import urllib.request,hashlib,json,pathlib
+          import time
+          def get(url):
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(url,timeout=150) as f: return f.read()
+                  except OSError:
+                      if attempt==3: raise
+                      time.sleep(4*(attempt+1))
           tag = '3.13-b19'
           api = 'https://api.github.com/repos/beeware/Python-Apple-support/releases/tags/'+tag
-          release = json.load(urllib.request.urlopen(api,timeout=60))
+          release = json.loads(get(api))
           asset, = [x for x in release['assets'] if '-iOS-support.' in x['name'] and x['name'].endswith('.tar.gz')]
           print(asset['name'],asset['size'])
-          data = urllib.request.urlopen(asset['browser_download_url'],timeout=180).read()
+          data = get(asset['browser_download_url'])
           assert len(data)==asset['size']
           if asset.get('digest'): assert asset['digest']=='sha256:'+hashlib.sha256(data).hexdigest()
           pathlib.Path('support.tar.gz').write_bytes(data)
@@ -51,7 +59,7 @@ jobs:
             if curl --fail --location --retry 2 --max-time 90 -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.artifactbundle.zip; then
               ditto -x -k "$RUNNER_TEMP/xcodegen.zip" "$RUNNER_TEMP/xcodegen"
               while IFS= read -r bin; do
-                if file "$bin" | grep -q 'Mach-O' && lipo "$bin" -verify_arch x86_64; then
+                if file "$bin" | grep -q 'Mach-O' && lipo "$bin" -verify_arch "$(uname -m)"; then
                   chmod +x "$bin"
                   export PATH="$(dirname "$bin"):$PATH"
                   break
@@ -61,7 +69,8 @@ jobs:
           fi
           command -v xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
           xcodegen generate
-          COCOAPODS_DISABLE_STATS=true pod install
+          export COCOAPODS_DISABLE_STATS=true
+          pod install || (sleep 6 && pod install)
       - name: Boot local test simulator
         run: |
           set -eo pipefail
