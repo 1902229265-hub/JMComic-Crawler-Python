@@ -33,6 +33,7 @@ targets:
           mkdir -p "$CODESIGNING_FOLDER_PATH/Embedded"
           rsync -a --delete --exclude=__pycache__ "$PROJECT_DIR/Embedded/" "$CODESIGNING_FOLDER_PATH/Embedded/"
           install_python Python.xcframework Embedded
+          cp "$PROJECT_DIR/PocketLite.onnx" "$CODESIGNING_FOLDER_PATH/PocketLite.onnx"
 
     settings:
       base:
@@ -49,7 +50,7 @@ targets:
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UIFileSharingEnabled: YES
         INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
-        CURRENT_PROJECT_VERSION: 5
-        MARKETING_VERSION: 1.4.0
+        CURRENT_PROJECT_VERSION: 6
+        MARKETING_VERSION: 1.4.1
     scheme:
       gatherCoverageData: false

@@ -51,15 +51,32 @@ enum LocalEngine {
                     guard PJTotal() == 3, PJCount() == 3, PJLimit() == (mode == 0 ? 4 : mode), b.count == 3, Shelf.all().contains(where:{$0.id == b.id}),
                           UIImage(contentsOfFile:b.page(2).path) != nil else { throw Issue("sample invalid") }
                     if mode == 0 {
-                        guard let input = UIImage(contentsOfFile:b.page(0).path) else { throw Issue("Missing sample") }
-                        for model in Weights.allCases {
+                        let fmt = UIGraphicsImageRendererFormat()
+                        fmt.scale = 1
+                        let input = UIGraphicsImageRenderer(size:CGSize(width:320,height:448),format:fmt).image { context in
+                            UIColor.white.setFill()
+                            context.fill(CGRect(x:0,y:0,width:320,height:448))
+                            UIColor.black.setStroke()
+                            for i in 1...12 {
+                                let path = UIBezierPath(ovalIn:CGRect(x:i*7,y:i*11,width:180,height:240))
+                                path.lineWidth = 2
+                                path.stroke()
+                            }
+                        }
+                        for model in [Weights.lite, .scale, .paint] {
                             let file = dest.deletingLastPathComponent().appendingPathComponent(model.rawValue+".onnx")
-                            try model.install(file)
-                            let factor = model == .scale ? 2 : 1
-                            let output = try await Painter.shared.apply(input,scale:factor,color:model == .paint)
+                            if model != .lite { try model.install(file) }
+                            let factor = model == .paint ? 1 : 2
+                            let started = ProcessInfo.processInfo.systemUptime
+                            let output = try await Painter.shared.apply(input,scale:factor,color:model == .paint,fast:model != .scale)
                             guard output.size.width == input.size.width * CGFloat(factor),
                                   let pixels = output.pngData(), pixels.count > 300 else { throw Issue("Invalid AI output") }
-                            print("Verified",model.rawValue,output.size,pixels.count)
+                            let elapsed = ProcessInfo.processInfo.systemUptime - started
+                            status += " " + model.rawValue + String(format:" %.3fs",elapsed)
+                            if model == .lite {
+                                let high = try await Painter.shared.apply(input,scale:4,color:false)
+                                guard high.size.width == input.size.width * 4 else { throw Issue("4x failed") }
+                            }
                             try await Painter.shared.remove(model)
                         }
                     }
@@ -67,7 +84,7 @@ enum LocalEngine {
                     guard CGPDFDocument(pdf as CFURL)?.numberOfPages == 3 else { throw Issue("pdf invalid") }
                     try? fm.removeItem(at:pdf)
                 }
-                status = "PASS: 2 x 3 pages + bookshelf + PDF + SR + color"
+                status = "PASS: 2 x 3 pages + bookshelf + PDF + SR + color " + String(status.dropFirst(4))
             } catch { status = "FAIL "+error.localizedDescription }
             try? status.write(to:dest,atomically:true,encoding:.utf8)
         }

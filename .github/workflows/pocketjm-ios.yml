@@ -82,6 +82,8 @@ jobs:
           cp "$(dirname "$header")"/*.h OrtHeaders/
           test -f OrtHeaders/onnxruntime_c_api.h
           cp "$(find "$RUNNER_TEMP/ort" -iname "LICENSE*" -type f | head -1)" PocketJM/ORT-License.txt
+          curl --retry 3 -fsSL --max-time 150 'https://huggingface.co/skillsafe-ai/realesr-animevideov3/resolve/main/model.onnx' -o PocketLite.onnx
+          echo "78baa685a1a92cac6e14ab2af2a8ad0ef56fa48629563b1414e3a7acc54d86e2  PocketLite.onnx" | shasum -a 256 -c -
           xcodegen generate
       - name: Boot local test simulator
         run: |
@@ -124,6 +126,7 @@ jobs:
           test -f Payload/PocketJM.app/Embedded/jmcomic/api.py
           test -f Payload/PocketJM.app/Frameworks/Python.framework/Python
           test -d Payload/PocketJM.app/python/lib/python3.13
+          test -f Payload/PocketJM.app/PocketLite.onnx
           plutil -lint Payload/PocketJM.app/Info.plist
           lipo Payload/PocketJM.app/PocketJM -verify_arch arm64
           ditto -c -k --keepParent Payload PocketJM-unsigned.ipa

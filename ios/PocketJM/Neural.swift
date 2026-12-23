@@ -1,23 +1,27 @@
 import UIKit
 import CryptoKit
 enum Weights: String, CaseIterable {
-    case scale, paint
+    case scale, paint, lite
     var url: URL {
-        URL(string:"https://huggingface.co/" + (self == .scale ?
+        if self == .lite { return URL(string:"https://huggingface.co/skillsafe-ai/realesr-animevideov3/resolve/main/model.onnx")! }
+        return URL(string:"https://huggingface.co/" + (self == .scale ?
             "deepghs/imgutils-models/resolve/main/real_esrgan/RealESRGAN_x4plus_anime_6B.onnx" :
             "Faridzar/manga-colorization-v2-onnx/resolve/main/manga-colorize-fp16.onnx"))!
     }
     var digest: String {
-        self == .scale ? "2648cab4c4343541c1aa291c6754e9e8edbe7a813fffc2a677423dd12cb6b7f7" :
+        if self == .lite { return "78baa685a1a92cac6e14ab2af2a8ad0ef56fa48629563b1414e3a7acc54d86e2" }
+        return self == .scale ? "2648cab4c4343541c1aa291c6754e9e8edbe7a813fffc2a677423dd12cb6b7f7" :
         "39660d0047ea6f1a0ddee6aa89054997f95ea566f4d56ff762f66dbcf1a1a7ef"
     }
-    var title: String { self == .scale ? "超分 · 17.9 MB" : "上色 · 61.7 MB" }
+    var title: String { self == .scale ? "精细超分 · 17.9 MB" : "上色 · 61.7 MB" }
     var file: URL {
-        FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
+        if self == .lite { return Bundle.main.bundleURL.appendingPathComponent("PocketLite.onnx") }
+        return FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
             .appendingPathComponent("Models").appendingPathComponent(rawValue+".onnx")
     }
     var ready: Bool { FileManager.default.fileExists(atPath:file.path) }
     func install(_ src: URL) throws {
+        guard self != .lite else { throw Issue("内置模型无需安装") }
         let size = try src.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
         guard size > 0, size <= (self == .scale ? 100000000 : 150000000) else { throw Issue("文件大小异常") }
         let data = try Data(contentsOf:src,options:.mappedIfSafe)
@@ -77,6 +81,7 @@ actor Painter {
     static let shared = Painter()
     private var nets = [Weights:Network]()
     func remove(_ w:Weights) throws {
+        guard w != .lite else { return }
         nets[w] = nil
         try FileManager.default.removeItem(at:w.file)
     }
@@ -92,16 +97,20 @@ actor Painter {
         f.scale = 1; f.opaque = true; f.preferredRange = .standard
         return UIGraphicsImageRenderer(size:size,format:f).image { _ in body() }
     }
-    func apply(_ source:UIImage, scale:Int, color:Bool) throws -> UIImage {
+    func apply(_ source:UIImage, scale:Int, color:Bool, fast:Bool = true, report:@Sendable (String,Double)->Void = {_,_ in}) throws -> UIImage {
         try Task.checkCancellation()
         let size = source.size
         let side = max(size.width,size.height)
         var image = source
         if color {
-            let ratio = min(1,640/side)
+            report("加载上色模型",0.02)
+            let colorModel = try net(.paint)
+            try Task.checkCancellation()
+            report("分析画面颜色",0.10)
+            let ratio = min(1,(fast ? 352 : 640)/side)
             let w = max(128,Int(size.width*ratio/32+0.5)*32)
             let h = max(128,Int(size.height*ratio/32+0.5)*32)
-            let shade = try net(.paint).process(source,w:w,h:h,paint:true)
+            let shade = try colorModel.process(source,w:w,h:h,paint:true)
             try Task.checkCancellation()
             image = draw(size) {
                 source.draw(at:.zero)
@@ -109,10 +118,19 @@ actor Painter {
             }
         }
         guard scale > 1 else { return image }
-        let model = try net(.scale)
+        let start:Double = color ? 0.40 : 0.02
+        report(fast ? "加载轻量超分" : "加载精细超分",start)
+        let model = try net(fast ? .lite : .scale)
+        try Task.checkCancellation()
         let ratio = min(1,4096/(CGFloat(scale)*side))
-        let w = max(1,Int(size.width*ratio)), h = max(1,Int(size.height*ratio))
-        let target = CGSize(width:w*scale,height:h*scale)
+        let target = CGSize(width:max(1,Int(size.width*ratio))*scale,height:max(1,Int(size.height*ratio))*scale)
+        // The compact network always emits 4x. Avoid calculating pixels that 2x discards.
+        let divisor = fast ? 4 : scale
+        let w = max(1,Int(ceil(target.width/CGFloat(divisor))))
+        let h = max(1,Int(ceil(target.height/CGFloat(divisor))))
+        let total = ((w+159)/160)*((h+159)/160)
+        var done = 0
+        report("超分 0 / \(total)",start)
         let base = draw(CGSize(width:w,height:h)) { image.draw(in:CGRect(x:0,y:0,width:w,height:h)) }
         guard let cg = base.cgImage else { throw Issue("图片解码失败") }
         var failure:Error?
@@ -126,17 +144,20 @@ actor Painter {
                             let box = rect.insetBy(dx:-12,dy:-12).intersection(CGRect(x:0,y:0,width:w,height:h))
                             guard let tile = cg.cropping(to:box) else { throw Issue("分块失败") }
                             let out = try model.process(UIImage(cgImage:tile),w:Int(box.width),h:Int(box.height),paint:false)
-                            let transform = CGAffineTransform(scaleX:CGFloat(scale),y:CGFloat(scale))
+                            let transform = CGAffineTransform(scaleX:CGFloat(divisor),y:CGFloat(divisor))
                             let context = UIGraphicsGetCurrentContext()
                             context?.saveGState()
                             context?.clip(to:rect.applying(transform))
                             out.draw(in:box.applying(transform))
                             context?.restoreGState()
+                            done += 1
+                            report("超分 \(done) / \(total)",start+(1-start)*Double(done)/Double(total))
                         }
                     } catch { failure = error; return }
                 }
             }
         }
+        try Task.checkCancellation()
         if let error = failure { throw error }
         return result
     }

@@ -1,6 +1,47 @@
 import SwiftUI
 import ImageIO
 
+final class RenderProgress: ObservableObject {
+    @Published var text = ""
+    @Published var value:Double = 0
+    @Published var busy = false
+    var token = UUID()
+    var page = -1
+    var began = Date()
+    func begin(_ index:Int) -> UUID {
+        token = UUID(); page = index; began = Date()
+        text = "准备当前页"; value = 0; busy = true
+        return token
+    }
+    func reset() { token = UUID(); busy = false; text = ""; value = 0 }
+}
+
+struct ProgressGlass: View {
+    @ObservedObject var info:RenderProgress
+    let page:Int
+    let stop:()->Void
+    var body:some View {
+        if page == info.page && !info.text.isEmpty {
+            HStack(spacing:12) {
+                if info.busy { ProgressView().tint(.white) }
+                VStack(alignment:.leading,spacing:5) {
+                    HStack {
+                        Text(info.text).lineLimit(2)
+                        if info.busy {
+                            Text(info.began,style:.timer).monospacedDigit().fixedSize()
+                        }
+                    }
+                    if info.busy { ProgressView(value:info.value).tint(.mint) }
+                }
+                Spacer(minLength:0)
+                Button(info.busy ? "停止" : "关闭",action:stop).buttonStyle(.bordered)
+            }.font(.footnote.bold()).foregroundStyle(.white).padding(12)
+                .background(.black.opacity(0.64),in:RoundedRectangle(cornerRadius:20))
+                .background(.thinMaterial,in:RoundedRectangle(cornerRadius:20))
+                .padding(.horizontal,16)
+        }
+    }
+}
 struct PageView: View {
     let book: Book
     let index: Int
@@ -8,11 +49,13 @@ struct PageView: View {
     var scale = 1
     var paint = false
     var active = false
+    var fast = true
+    var info:RenderProgress?
     @State private var rendered:UIImage?
     @State private var comparing = false
-    @State private var processing = false
-    @State private var errorText = ""
-    private var key:String { "\(book.id)-\(index)-\(scale)-\(paint)" }
+
+
+    private var key:String { "\(book.id)-\(index)-\(scale)-\(paint)-\(fast)" }
     private static let cache:NSCache<NSString,UIImage> = {
         let c = NSCache<NSString,UIImage>()
         c.totalCostLimit = 84000000
@@ -28,28 +71,37 @@ struct PageView: View {
                     .onLongPressGesture(minimumDuration:0.25,maximumDistance:12,perform:{},onPressingChanged:{ down in
                         if rendered != nil { comparing = down }
                     })
-                    .overlay(alignment:.center) {
-                        if processing || comparing || !errorText.isEmpty {
-                            HStack {
-                                if processing { ProgressView().tint(.white) }
-                                Text(comparing ? "原图" : processing ? "AI 正在处理第 \(index+1) 页" : errorText)
-                            }.font(.caption).foregroundStyle(.white).padding(10).background(.black.opacity(0.72),in:Capsule()).allowsHitTesting(false)
-                        }
+                    .overlay {
+                        if comparing { Text("原图").padding(10).background(.regularMaterial,in:Capsule()) }
                     }
                     .task(id:key+"-\(active)") {
-                        processing = false; errorText = ""; comparing = false
+                        comparing = false
                         rendered = Self.cache.object(forKey:key as NSString)
-                        guard active, rendered == nil, paint || scale > 1 else { return }
+                        guard active, let info else { return }
+                        info.reset()
+                        guard rendered == nil, paint || scale > 1 else { return }
+                        let token = info.begin(index)
                         do {
-                            try await Task.sleep(nanoseconds:300000000)
-                            processing = true
-                            let result = try await Painter.shared.apply(image,scale:scale,color:paint)
+                            try await Task.sleep(nanoseconds:170000000)
+                            let result = try await Painter.shared.apply(image,scale:scale,color:paint,fast:fast) { text,progress in
+                                Task { @MainActor in
+                                    if info.token == token && info.busy {
+                                        info.text = text; info.value = progress
+                                    }
+                                }
+                            }
                             try Task.checkCancellation()
+                            guard info.token == token else { return }
                             rendered = result
                             Self.cache.setObject(result,forKey:key as NSString,cost:Int(result.size.width*result.size.height*4))
-                            processing = false
+                            info.busy = false
+                            info.text = String(format:"第 %d 页已完成 · %.1f 秒",index+1,Date().timeIntervalSince(info.began))
+                            try await Task.sleep(nanoseconds:1800000000)
+                            if info.token == token { info.reset() }
                         } catch {
-                            if !Task.isCancelled { processing = false; errorText = error.localizedDescription }
+                            if !Task.isCancelled && info.token == token {
+                                info.busy = false; info.text = error.localizedDescription
+                            }
                         }
                     }
             }
@@ -79,6 +131,8 @@ struct Reader: View {
     let book: Book
     @AppStorage("night") var night = false
     @State private var current = 0
+    @StateObject private var info = RenderProgress()
+    @AppStorage("quickAI") private var fast = true
     @State private var tools = false
     @State private var translating = false
     @AppStorage("readerScale") private var scale = 1
@@ -92,7 +146,7 @@ struct Reader: View {
                 ScrollView {
                     LazyVStack(spacing:0) {
                         ForEach(0..<book.count,id:\.self) { i in
-                            PageView(book:book,index:i,scale:scale,paint:paint,active:current == i && !tools && !translating)
+                            PageView(book:book,index:i,scale:scale,paint:paint,active:current == i && !tools && !translating,fast:fast,info:info)
                                 .background(GeometryReader { g in
                                     Color.clear.preference(key:Offsets.self,value:[i:g.frame(in:.named("pages")).minY])
                                 }).id(i)
@@ -114,6 +168,15 @@ struct Reader: View {
                         restored = true
                     }
                 }
+                if !tools && !translating {
+                    VStack {
+                        Spacer()
+                        ProgressGlass(info:info,page:current) {
+                            if info.busy { paint = false; scale = 1 }
+                            info.reset()
+                        }.padding(.bottom,clean ? 12 : 80)
+                    }
+                }
                 if !clean {
                     VStack {
                         HStack {
@@ -121,16 +184,14 @@ struct Reader: View {
                             Spacer()
                             Text(book.title).lineLimit(1)
                             Spacer()
-                            Menu {
-                                Button { tools = true } label: { Label("阅读设置 · AI 超分与上色",systemImage:"slider.horizontal.3") }
-                                if #available(iOS 18.0,*) {
-                                    Button { translating = true } label: { Label("翻译当前页",systemImage:"character.bubble") }
-                                } else { Text("翻译需要 iOS 18 或更高版本") }
-                                Button { night.toggle() } label: { Label(night ? "日间阅读" : "夜间阅读",systemImage:night ? "sun.max":"moon") }
-                                if paint || scale > 1 {
-                                    Button("恢复原图") { paint = false; scale = 1 }
-                                }
-                            } label: { Image(systemName:"ellipsis.circle").font(.title2).frame(width:44,height:44) }.accessibilityLabel("阅读设置")
+                            if #available(iOS 18.0,*) {
+                                Button { translating = true } label: { Image(systemName:"character.bubble").frame(width:40,height:44) }.accessibilityLabel("翻译当前页")
+                            }
+                            Button { tools = true } label: {
+                                Image(systemName:"ellipsis").font(.headline).frame(width:46,height:38)
+                                    .background(.ultraThinMaterial,in:Capsule())
+                                    .overlay(Capsule().stroke(.white.opacity(0.48)))
+                            }.accessibilityLabel("阅读设置")
                         }.padding().background(.regularMaterial)
                         Spacer()
                         HStack {
@@ -149,7 +210,7 @@ struct Reader: View {
             }
         }.background(night ? Color.black : Color(uiColor:.systemBackground))
         .preferredColorScheme(night ? .dark : nil).statusBarHidden(clean)
-        .sheet(isPresented:$tools) { ReadingTools(scale:$scale,paint:$paint,night:$night) }
+        .sheet(isPresented:$tools) { ReadingTools(scale:$scale,paint:$paint,night:$night,fast:$fast).presentationDetents([.fraction(0.80),.large]).presentationDragIndicator(.visible) }
         .sheet(isPresented:$translating) { if #available(iOS 18.0,*) { PageTranslation(url:book.page(current)) } }
     }
 }

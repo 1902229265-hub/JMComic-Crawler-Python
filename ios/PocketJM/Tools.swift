@@ -3,10 +3,30 @@ import Translation
 import Vision
 import UniformTypeIdentifiers
 
+private final class ModelDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    let update:@Sendable (Int64)->Void
+    init(_ update:@escaping @Sendable (Int64)->Void) { self.update = update }
+    func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didFinishDownloadingTo location:URL) {}
+    func urlSession(_ session:URLSession,downloadTask:URLSessionDownloadTask,didWriteData bytesWritten:Int64,totalBytesWritten:Int64,totalBytesExpectedToWrite:Int64) {
+        if totalBytesWritten > 150000000 { downloadTask.cancel() }
+        if (totalBytesWritten-bytesWritten)/262144 != totalBytesWritten/262144 { update(totalBytesWritten) }
+    }
+}
+
+private struct Frost:ViewModifier {
+    @ViewBuilder func body(content:Content) -> some View {
+        if #available(iOS 16.4,*) { content.presentationBackground(.ultraThinMaterial) }
+        else { content }
+    }
+}
+
 struct ReadingTools: View {
     @Binding var scale:Int
     @Binding var paint:Bool
     @Binding var night:Bool
+    @Binding var fast:Bool
+    @State private var bytes:Int64 = 0
+    @State private var downloadID = UUID()
     @Environment(\.dismiss) var dismiss
     @State private var installed = Set(Weights.allCases.filter{$0.ready})
     @State private var busy:Weights?
@@ -15,7 +35,18 @@ struct ReadingTools: View {
     @State private var message = ""
     @State private var task:Task<Void,Never>?
     func load(_ w:Weights, file:URL? = nil) {
-        busy = w; message = ""
+        busy = w; message = file == nil ? "正在连接模型站…" : "正在校验文件…"
+        bytes = 0
+        let ticket = UUID()
+        downloadID = ticket
+        let observer = ModelDownload { n in
+            Task { @MainActor in
+                if downloadID == ticket && busy == w {
+                    bytes = n
+                    message = String(format:"已下载 %.1f MB",Double(n)/1000000)
+                }
+            }
+        }
         task = Task {
             defer { busy = nil; task = nil }
             do {
@@ -25,7 +56,12 @@ struct ReadingTools: View {
                         defer { if access { url.stopAccessingSecurityScopedResource() } }
                         try w.install(url)
                     } else {
-                        let (temp,response) = try await URLSession.shared.download(from:w.url)
+                        let config = URLSessionConfiguration.ephemeral
+                        config.timeoutIntervalForRequest = 18
+                        config.timeoutIntervalForResource = 150
+                        let session = URLSession(configuration:config)
+                        defer { session.invalidateAndCancel() }
+                        let (temp,response) = try await session.download(from:w.url,delegate:observer)
                         defer { try? FileManager.default.removeItem(at:temp) }
                         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Issue("模型下载失败，请从文件导入") }
                         try w.install(temp)
@@ -33,27 +69,60 @@ struct ReadingTools: View {
                 }
                 try await withTaskCancellationHandler(operation:{ try await job.value },onCancel:{ job.cancel() })
                 installed.insert(w)
-                if w == .scale { scale = 2 } else { paint = true }
+                if w == .scale { fast = false; scale = 2 } else { paint = true }
                 message = "已校验并开启。点「完成」查看效果。"
-            } catch { message = Task.isCancelled ? "已取消" : error.localizedDescription }
+            } catch { message = Task.isCancelled ? "已取消" : error.localizedDescription + " 可从文件导入，或直接使用内置快速超分。" }
         }
+    }
+    @ViewBuilder private func choice(_ text:String,_ selected:Bool,action:@escaping ()->Void) -> some View {
+        Button(action:action) {
+            HStack(spacing:5) {
+                if selected { Image(systemName:"checkmark.circle.fill") }
+                Text(text).font(.subheadline.bold())
+            }.frame(maxWidth:.infinity,minHeight:44)
+                .foregroundColor(selected ? .white : .primary)
+                .background(selected ? Color(red:0.02,green:0.42,blue:0.35) : Color.secondary.opacity(0.1),in:RoundedRectangle(cornerRadius:14))
+        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+    }
+    private var panel:some View {
+        VStack(alignment:.leading,spacing:15) {
+            HStack {
+                Label("AI 超分",systemImage:"sparkles").font(.headline)
+                Spacer()
+                Text(fast ? "内置 · 免下载" : "精细 · 较慢").font(.caption.bold()).foregroundStyle(.secondary)
+            }
+            HStack { choice("原图",scale == 1){scale = 1}; choice("2×",scale == 2){scale = 2}; choice("4×",scale == 4){scale = 4} }
+            HStack {
+                choice("快速",fast){fast = true}
+                choice("精细",!fast){
+                    if installed.contains(.scale) { fast = false }
+                    else { message = "请先在下方获取精细超分模型。" }
+                }
+            }
+            Divider()
+            if installed.contains(.paint) {
+                Toggle("AI 自动上色",isOn:$paint)
+            } else {
+                Button { load(.paint) } label: {
+                    Label("获取上色模型 · 61.7 MB",systemImage:"arrow.down.circle").frame(maxWidth:.infinity,minHeight:34)
+                }.disabled(busy != nil)
+            }
+            Toggle("夜间阅读",isOn:$night)
+            Text("快速模式优先响应速度。上色使用低分辨率色彩层，超分输出长边最多 4096 像素。按住页面查看原图。").font(.caption).foregroundStyle(.secondary)
+            if busy != nil && bytes > 0 {
+                ProgressView(value:min(1,Double(bytes)/(busy == .paint ? 61700000 : 17900000)))
+            }
+            if !message.isEmpty { Text(message).font(.footnote.bold()) }
+            if busy != nil && task != nil { Button("取消下载"){task?.cancel()}.buttonStyle(.bordered) }
+        }.padding(16).background(.thinMaterial,in:RoundedRectangle(cornerRadius:24))
+            .overlay(RoundedRectangle(cornerRadius:24).stroke(.white.opacity(0.42)))
     }
     var body:some View {
         NavigationStack {
             Form {
+                Section { panel.listRowInsets(EdgeInsets()).listRowBackground(Color.clear) }
                 Section {
-                    Picker("AI 超分",selection:$scale) {
-                        Text("关闭").tag(1)
-                        Text("2×").tag(2)
-                        Text("4×").tag(4)
-                    }.disabled(!installed.contains(.scale))
-                    Toggle("AI 自动上色",isOn:$paint).disabled(!installed.contains(.paint))
-                    Toggle("夜间阅读",isOn:$night)
-                } header: { Text("阅读效果") } footer: {
-                    Text("按当前页处理，长边最多 4096 像素。按住页面对比原图，松开恢复。原文件和 PDF 不会改变。")
-                }
-                Section {
-                    ForEach(Weights.allCases,id:\.self) { w in
+                    ForEach([Weights.paint, .scale],id:\.self) { w in
                         HStack {
                             VStack(alignment:.leading) {
                                 Text(w.title)
@@ -63,7 +132,7 @@ struct ReadingTools: View {
                             if installed.contains(w) {
                                 Menu {
                                     Button("移除模型",role:.destructive) {
-                                        if w == .scale { scale = 1 } else { paint = false }
+                                        if w == .scale { fast = true } else { paint = false }
                                         busy = w
                                         Task {
                                             defer { busy = nil }
@@ -84,16 +153,18 @@ struct ReadingTools: View {
                             }
                         }
                     }
-                    if !message.isEmpty { Text(message).font(.footnote) }
+
                 } header:{Text("本机模型")} footer:{
                     Text("模型来自 Hugging Face，建议使用 Wi-Fi。首次获取后可离线处理，不上传漫画。大图可能耗时较长。")
                 }
                 Section("翻译") {
-                    Text("在阅读页右上角选择「翻译当前页」。通过系统文字识别和翻译生成简中对照，可能需要下载系统语言包。").font(.footnote)
+                    Text("点阅读页右上角的文字气泡图标（iOS 18 起）。通过系统文字识别和翻译生成简中对照，可能需要下载系统语言包。").font(.footnote)
                 }
-            }.navigationTitle("阅读设置").navigationBarTitleDisplayMode(.inline)
+            }.scrollContentBackground(.hidden)
+                .background(LinearGradient(colors:[Color.mint.opacity(0.22),Color.clear,Color.teal.opacity(0.14)],startPoint:.topLeading,endPoint:.bottomTrailing).ignoresSafeArea())
+                .navigationTitle("阅读设置").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("完成"){dismiss()}.disabled(busy != nil) }
-        }.interactiveDismissDisabled(busy != nil)
+        }.modifier(Frost()).interactiveDismissDisabled(busy != nil)
         .fileImporter(isPresented:$importing,allowedContentTypes:[.data]) { result in
             if case .success(let file) = result { load(chosen,file:file) }
         }
