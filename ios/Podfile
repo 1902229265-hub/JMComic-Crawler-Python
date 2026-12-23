@@ -1,0 +1,19 @@
+platform :ios, '16.0'
+install! 'cocoapods', :deterministic_uuids => false
+target 'PocketJM' do
+  use_frameworks! :linkage => :static
+  pod 'onnxruntime-objc', '1.22.0'
+end
+post_install do |installer|
+  installer.pods_project.targets.each do |t|
+    t.build_configurations.each do |c|
+      c.build_settings['GCC_TREAT_WARNINGS_AS_ERRORS'] = 'NO'
+      c.build_settings['OTHER_CPLUSPLUSFLAGS'] = ['$(inherited)', '-Wno-error']
+    end
+    t.source_build_phase.files.each do |f|
+      if f.settings && f.settings['COMPILER_FLAGS']
+        f.settings['COMPILER_FLAGS'] = f.settings['COMPILER_FLAGS'].gsub('-Werror','-Wno-error')
+      end
+    end
+  end
+end

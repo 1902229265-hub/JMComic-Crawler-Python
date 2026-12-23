@@ -50,7 +50,8 @@ enum LocalEngine {
                     defer { try? fm.removeItem(at:b.folder) }
                     guard PJTotal() == 3, PJCount() == 3, PJLimit() == (mode == 0 ? 4 : mode), b.count == 3, Shelf.all().contains(where:{$0.id == b.id}),
                           UIImage(contentsOfFile:b.page(2).path) != nil else { throw Issue("sample invalid") }
-                    if mode == 0, let input = UIImage(contentsOfFile:b.page(0).path) {
+                    if mode == 0 {
+                        guard let input = UIImage(contentsOfFile:b.page(0).path) else { throw Issue("Missing sample") }
                         for model in Weights.allCases {
                             let file = dest.deletingLastPathComponent().appendingPathComponent(model.rawValue+".onnx")
                             try model.install(file)

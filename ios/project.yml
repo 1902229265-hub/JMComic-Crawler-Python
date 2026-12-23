@@ -3,9 +3,6 @@ options:
   deploymentTarget:
     iOS: '16.0'
 packages:
-  onnxruntime-swift-package-manager:
-    url: https://github.com/microsoft/onnxruntime-swift-package-manager.git
-    exactVersion: 1.24.2
   ZIPFoundation:
     url: https://github.com/weichsel/ZIPFoundation.git
     exactVersion: 0.9.19
@@ -16,8 +13,6 @@ targets:
     sources: [PocketJM]
     dependencies:
       - package: ZIPFoundation
-      - package: onnxruntime-swift-package-manager
-        product: onnxruntime
       - framework: Python.xcframework
         embed: true
     postBuildScripts:
