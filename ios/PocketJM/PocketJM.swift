@@ -3,6 +3,11 @@ import UniformTypeIdentifiers
 
 @main
 struct PocketJMApp: App {
+    init() {
+        #if targetEnvironment(simulator)
+        LocalEngine.smoke()
+        #endif
+    }
     var body: some Scene { WindowGroup { Home().tint(Color(red:0.13,green:0.55,blue:0.46)) } }
 }
 struct SharedFile: Identifiable {
