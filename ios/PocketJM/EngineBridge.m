@@ -1,0 +1,181 @@
+#define PY_SSIZE_T_CLEAN
+#include <Python/Python.h>
+#import "EngineBridge.h"
+#import <UIKit/UIKit.h>
+#import <ImageIO/ImageIO.h>
+#import <CommonCrypto/CommonCryptor.h>
+#include <stdatomic.h>
+
+static atomic_bool stopped;
+static atomic_int pageCount;
+static NSURLSession *transport;
+void PJCancel(void) {
+    atomic_store(&stopped,true);
+    [transport getAllTasksWithCompletionHandler:^(NSArray<__kindof NSURLSessionTask *> *tasks) {
+        for (NSURLSessionTask *task in tasks) [task cancel];
+    }];
+}
+int PJCount(void) { return atomic_load(&pageCount); }
+static PyObject *cancelled(PyObject *s,PyObject *a) {return PyBool_FromLong(atomic_load(&stopped));}
+static PyObject *progress(PyObject *s,PyObject *a) {return PyLong_FromLong(atomic_fetch_add(&pageCount,1)+1);}
+static PyObject *fail(const char *reason) {PyErr_SetString(PyExc_ValueError,reason);return NULL;}
+static PyObject *aes(PyObject *s,PyObject *args) {
+    const char *key,*src;
+    Py_ssize_t n,m;
+    if (!PyArg_ParseTuple(args,"y#y#",&key,&n,&src,&m)) return NULL;
+    if (m<16 || m%16 || m>33554432) return fail("Invalid block data");
+    PyObject *out=PyBytes_FromStringAndSize(NULL,m);
+    if (!out) return NULL;
+    size_t written=0;
+    CCCryptorStatus status=CCCrypt(kCCDecrypt,kCCAlgorithmAES,kCCOptionECBMode,key,n,NULL,src,m,PyBytes_AS_STRING(out),m,&written);
+    if (status!=kCCSuccess || written!=m) {Py_DECREF(out);return fail("Invalid response");}
+    return out;
+}
+static PyObject *httpCall(PyObject *s,PyObject *args) {
+    @autoreleasepool {
+        const char *method,*address,*headers,*payload;
+        if (!PyArg_ParseTuple(args,"ssss",&method,&address,&headers,&payload)) return NULL;
+        NSURL *url=[NSURL URLWithString:@(address)];
+        if (![url.scheme.lowercaseString isEqualToString:@"https"] || !url.host || url.user) return fail("HTTPS required");
+        NSMutableURLRequest *req=[NSMutableURLRequest requestWithURL:url];
+        req.HTTPMethod=@(method);
+        req.allHTTPHeaderFields=[NSJSONSerialization JSONObjectWithData:[@(headers) dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+        if (strlen(payload)) req.HTTPBody=[@(payload) dataUsingEncoding:NSUTF8StringEncoding];
+        __block NSData *data;
+        __block NSHTTPURLResponse *resp;
+        __block NSError *problem;
+        dispatch_semaphore_t done=dispatch_semaphore_create(0);
+        NSURLSessionDataTask *task=[transport dataTaskWithRequest:req completionHandler:^(NSData *value, NSURLResponse *response, NSError *err) {
+            data=value; resp=(NSHTTPURLResponse *)response; problem=err;
+            dispatch_semaphore_signal(done);
+        }];
+        Py_BEGIN_ALLOW_THREADS
+        [task resume];
+        dispatch_semaphore_wait(done,DISPATCH_TIME_FOREVER);
+        Py_END_ALLOW_THREADS
+        if (problem || !resp || data.length>33554432) {
+            PyObject *detail=Py_BuildValue("(is)",(int)(problem ? problem.code : -1103),"transport");
+            PyErr_SetObject(PyExc_OSError,detail);Py_DECREF(detail);return NULL;
+        }
+        NSMutableDictionary *cookies=[NSMutableDictionary dictionary];
+        for (NSHTTPCookie *c in [NSHTTPCookie cookiesWithResponseHeaderFields:resp.allHeaderFields forURL:resp.URL]) cookies[c.name]=c.value;
+        NSDictionary *meta=@{@"url":resp.URL.absoluteString,@"status":@(resp.statusCode),@"headers":resp.allHeaderFields,@"cookies":cookies};
+        NSData *json=[NSJSONSerialization dataWithJSONObject:meta options:0 error:nil];
+        if (!json) return fail("Invalid response metadata");
+        return Py_BuildValue("(y#y#)",data.bytes?data.bytes:"",(Py_ssize_t)data.length,json.bytes,(Py_ssize_t)json.length);
+    }
+}
+
+static PyObject *dimensions(PyObject *s,PyObject *args) {
+    @autoreleasepool {
+        const char *src; Py_ssize_t len;
+        if (!PyArg_ParseTuple(args,"y#",&src,&len)) return NULL;
+        CGImageSourceRef image=CGImageSourceCreateWithData((__bridge CFDataRef)[NSData dataWithBytes:src length:len],NULL);
+        if (!image) return fail("Bad image");
+        NSDictionary *props=CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(image,0,NULL));
+        CFRelease(image);
+        int w=[props[(__bridge NSString *)kCGImagePropertyPixelWidth] intValue];
+        int h=[props[(__bridge NSString *)kCGImagePropertyPixelHeight] intValue];
+        if (w<1 || h<1 || w>32000000/h) return fail("Oversize image");
+        return Py_BuildValue("(ii)",w,h);
+    }
+}
+static PyObject *render(PyObject *s,PyObject *args) {
+    @autoreleasepool {
+        const char *src,*plan,*path;Py_ssize_t len;
+        if (!PyArg_ParseTuple(args,"y#ss",&src,&len,&plan,&path)) return NULL;
+        UIImage *image=[UIImage imageWithData:[NSData dataWithBytes:src length:len]];
+        NSArray *ops=[NSJSONSerialization JSONObjectWithData:[@(plan) dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+        if (!image || !ops) return fail("Invalid image");
+        NSData *result;
+        if (!ops.count) result=UIImagePNGRepresentation(image);
+        else {
+            UIGraphicsImageRendererFormat *format=[UIGraphicsImageRendererFormat defaultFormat];
+            format.scale=1;format.opaque=YES;
+            UIGraphicsImageRenderer *r=[[UIGraphicsImageRenderer alloc] initWithSize:image.size format:format];
+            result=[r JPEGDataWithCompressionQuality:0.96 actions:^(UIGraphicsImageRendererContext *ctx) {
+                CGContextSetInterpolationQuality(ctx.CGContext,kCGInterpolationNone);
+                for (NSArray *op in ops) {
+                    NSArray *from=op[0],*to=op[1];
+                    CGRect dst=CGRectMake([to[0] doubleValue],[to[1] doubleValue],[to[2] doubleValue]-[to[0] doubleValue],[to[3] doubleValue]-[to[1] doubleValue]);
+                    CGContextSaveGState(ctx.CGContext);
+                    CGContextClipToRect(ctx.CGContext,dst);
+                    [image drawAtPoint:CGPointMake(dst.origin.x-[from[0] doubleValue],dst.origin.y-[from[1] doubleValue])];
+                    CGContextRestoreGState(ctx.CGContext);
+                }
+            }];
+        }
+        if (![result writeToFile:@(path) atomically:YES]) return fail("Image write failed");
+        Py_RETURN_NONE;
+    }
+}
+static PyObject *sample(PyObject *s,PyObject *a) {
+    @autoreleasepool {
+        UIGraphicsImageRenderer *r=[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(128,170)];
+        NSData *data=[r PNGDataWithActions:^(UIGraphicsImageRendererContext *c) {
+            [[UIColor systemTealColor] setFill];
+            UIRectFill(CGRectMake(0,0,128,170));
+        }];
+        return PyBytes_FromStringAndSize(data.bytes,data.length);
+    }
+}
+static PyMethodDef methods[]={
+    {"http",httpCall,METH_VARARGS,NULL},{"aes",aes,METH_VARARGS,NULL},
+    {"dimensions",dimensions,METH_VARARGS,NULL},{"render",render,METH_VARARGS,NULL},
+    {"sample",sample,METH_NOARGS,NULL},{"cancelled",cancelled,METH_NOARGS,NULL},
+    {"progress",progress,METH_NOARGS,NULL},{NULL,NULL,0,NULL}};
+static struct PyModuleDef module={PyModuleDef_HEAD_INIT,"_pocket",NULL,-1,methods};
+static PyObject *makePocket(void){return PyModule_Create(&module);}
+
+static BOOL initialized;
+static NSString *startEngine(void) {
+    if (initialized) return nil;
+    if (PyImport_AppendInittab("_pocket",makePocket)<0) return @"模块注册失败";
+    PyPreConfig pre;
+    PyPreConfig_InitIsolatedConfig(&pre);
+    pre.utf8_mode=1;
+    if (PyStatus_Exception(Py_PreInitialize(&pre))) return @"Python 预初始化失败";
+    PyConfig cfg;
+    PyConfig_InitIsolatedConfig(&cfg);
+    cfg.write_bytecode=0;
+    cfg.buffered_stdio=0;
+    cfg.install_signal_handlers=0;
+    NSString *root=NSBundle.mainBundle.resourcePath;
+    NSString *home=[root stringByAppendingPathComponent:@"python"];
+    PyStatus status=PyConfig_SetBytesString(&cfg,&cfg.home,home.fileSystemRepresentation);
+    if (!PyStatus_Exception(status)) status=Py_InitializeFromConfig(&cfg);
+    PyConfig_Clear(&cfg);
+    if (PyStatus_Exception(status)) return @"Python 运行库初始化失败";
+    PyObject *path=PyUnicode_FromString([root stringByAppendingPathComponent:@"Embedded"].fileSystemRepresentation);
+    PyList_Insert(PySys_GetObject("path"),0,path);
+    Py_DECREF(path);
+    initialized=YES;
+    PyEval_SaveThread();
+    return nil;
+}
+NSString *PJRun(NSString *code,NSString *directory) {
+    @synchronized ([NSBundle mainBundle]) {
+        atomic_store(&stopped,false);atomic_store(&pageCount,0);
+        NSURLSessionConfiguration *config=NSURLSessionConfiguration.ephemeralSessionConfiguration;
+        config.timeoutIntervalForRequest=20;
+        config.timeoutIntervalForResource=45;
+        config.HTTPShouldSetCookies=NO;
+        config.URLCache=nil;
+        transport=[NSURLSession sessionWithConfiguration:config];
+        NSString *failure=startEngine();
+        if (failure) return [NSString stringWithFormat:@"{\"error\":\"%@\"}",failure];
+        PyGILState_STATE state=PyGILState_Ensure();
+        PyObject *engine=PyImport_ImportModule("pocket");
+        PyObject *value=engine ? PyObject_CallMethod(engine,"run","ss",code.UTF8String,directory.fileSystemRepresentation):NULL;
+        NSString *answer=@"{\"error\":\"Python 模块载入失败\"}";
+        if (value && PyUnicode_Check(value)) answer=[NSString stringWithUTF8String:PyUnicode_AsUTF8(value)];
+        if (PyErr_Occurred()) {
+            if ([code isEqualToString:@"sample"]) PyErr_Print();
+            else PyErr_Clear();
+        }
+        Py_XDECREF(value); Py_XDECREF(engine);
+        PyGILState_Release(state);
+        [transport finishTasksAndInvalidate];
+        return answer;
+    }
+}
