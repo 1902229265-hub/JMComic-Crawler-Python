@@ -7,6 +7,11 @@
 #include <stdatomic.h>
 
 static atomic_bool stopped;
+static atomic_int stage;
+static atomic_llong firstMillis;
+static double began;
+int PJStage(void) {return atomic_load(&stage);}
+double PJFirst(void) {return atomic_load(&firstMillis)/1000.0;}
 static atomic_int pageCount, pageTotal, workerLimit;
 static atomic_llong received;
 int PJTotal(void) {return atomic_load(&pageTotal);}
@@ -20,15 +25,21 @@ static PyObject *stats(PyObject *s,PyObject *args) {
     Py_RETURN_NONE;
 }
 static NSURLSession *transport;
+static int previousMode = -1;
 void PJCancel(void) {
-    atomic_store(&stopped,true);
-    [transport getAllTasksWithCompletionHandler:^(NSArray<__kindof NSURLSessionTask *> *tasks) {
-        for (NSURLSessionTask *task in tasks) [task cancel];
-    }];
+    @synchronized ([NSURLSession class]) {
+        atomic_store(&stopped,true);
+        [transport invalidateAndCancel];
+        transport=nil;
+    }
 }
 int PJCount(void) { return atomic_load(&pageCount); }
 static PyObject *cancelled(PyObject *s,PyObject *a) {return PyBool_FromLong(atomic_load(&stopped));}
-static PyObject *progress(PyObject *s,PyObject *a) {return PyLong_FromLong(atomic_fetch_add(&pageCount,1)+1);}
+static PyObject *progress(PyObject *s,PyObject *a) {
+    int pages=atomic_fetch_add(&pageCount,1)+1;
+    if(pages==1) atomic_store(&firstMillis,(long long)((NSProcessInfo.processInfo.systemUptime-began)*1000));
+    return PyLong_FromLong(pages);
+}
 static PyObject *fail(const char *reason) {PyErr_SetString(PyExc_ValueError,reason);return NULL;}
 static PyObject *aes(PyObject *s,PyObject *args) {
     const char *key,*src;
@@ -49,6 +60,9 @@ static PyObject *httpCall(PyObject *s,PyObject *args) {
         NSURL *url=[NSURL URLWithString:@(address)];
         if (![url.scheme.lowercaseString isEqualToString:@"https"] || !url.host || url.user) return fail("HTTPS required");
         NSMutableURLRequest *req=[NSMutableURLRequest requestWithURL:url];
+        BOOL page=[url.path hasPrefix:@"/media/"];
+        if (!page) req.timeoutInterval=8;
+        atomic_store(&stage,page ? 4 : [url.path containsString:@"album"] ? 2 : ([url.path containsString:@"photo"] || PJTotal()>0) ? 3 : 1);
         req.HTTPMethod=@(method);
         req.allHTTPHeaderFields=[NSJSONSerialization JSONObjectWithData:[@(headers) dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
         if (strlen(payload)) req.HTTPBody=[@(payload) dataUsingEncoding:NSUTF8StringEncoding];
@@ -56,10 +70,15 @@ static PyObject *httpCall(PyObject *s,PyObject *args) {
         __block NSHTTPURLResponse *resp;
         __block NSError *problem;
         dispatch_semaphore_t done=dispatch_semaphore_create(0);
-        NSURLSessionDataTask *task=[transport dataTaskWithRequest:req completionHandler:^(NSData *value, NSURLResponse *response, NSError *err) {
+        NSURLSessionDataTask *task;
+        @synchronized ([NSURLSession class]) {
+        if (!transport || atomic_load(&stopped)) return fail("cancelled");
+        task=[transport dataTaskWithRequest:req completionHandler:^(NSData *value, NSURLResponse *response, NSError *err) {
             data=value; resp=(NSHTTPURLResponse *)response; problem=err;
             dispatch_semaphore_signal(done);
         }];
+        }
+        if (!task) return fail("session closed");
         Py_BEGIN_ALLOW_THREADS
         [task resume];
         dispatch_semaphore_wait(done,DISPATCH_TIME_FOREVER);
@@ -177,17 +196,38 @@ static NSString *startEngine(void) {
     PyEval_SaveThread();
     return nil;
 }
-NSString *PJRun(NSString *code,NSString *directory,int mode) {
+void PJWarm(void) {
     @synchronized ([NSBundle mainBundle]) {
-        atomic_store(&stopped,false);atomic_store(&pageCount,0);
+        if (startEngine()) return;
+        PyGILState_STATE state=PyGILState_Ensure();
+        PyObject *engine=PyImport_ImportModule("pocket");
+        Py_XDECREF(engine);
+        PyErr_Clear();
+        PyGILState_Release(state);
+    }
+}
+NSString *PJRun(NSString *code,NSString *directory,int mode) {
+    atomic_store(&stopped,false);
+    @synchronized ([NSBundle mainBundle]) {
+        began=NSProcessInfo.processInfo.systemUptime;
+        atomic_store(&stage,0);atomic_store(&firstMillis,0);
+        atomic_store(&pageCount,0);
         atomic_store(&received,0);atomic_store(&pageTotal,0);atomic_store(&workerLimit,0);
+        @synchronized ([NSURLSession class]) {
+        if (atomic_load(&stopped)) return @"{}";
+        if (!transport || previousMode != mode) {
+        [transport finishTasksAndInvalidate];
+        previousMode=mode;
         NSURLSessionConfiguration *config=NSURLSessionConfiguration.ephemeralSessionConfiguration;
         config.HTTPMaximumConnectionsPerHost=mode>0 ? MIN(mode,16) : 10;
         config.timeoutIntervalForRequest=20;
         config.timeoutIntervalForResource=45;
         config.HTTPShouldSetCookies=NO;
         config.URLCache=nil;
+        config.URLCredentialStorage=nil;
         transport=[NSURLSession sessionWithConfiguration:config];
+        }
+        }
         NSString *failure=startEngine();
         if (failure) return [NSString stringWithFormat:@"{\"error\":\"%@\"}",failure];
         PyGILState_STATE state=PyGILState_Ensure();
@@ -201,7 +241,7 @@ NSString *PJRun(NSString *code,NSString *directory,int mode) {
         }
         Py_XDECREF(value); Py_XDECREF(engine);
         PyGILState_Release(state);
-        [transport finishTasksAndInvalidate];
+        atomic_store(&stage,5);
         return answer;
     }
 }

@@ -63,6 +63,53 @@ class Window:
 total=0
 window=Window(0)
 
+class ImageRoutes:
+    """Rank the client's existing image hosts using successful page transfers only."""
+    def __init__(self):
+        self.lock=threading.Lock()
+        self.cost={}
+        self.issued={}
+        self.pending={}
+
+    def pick(self,candidates):
+        hosts=candidates[:3]
+        with self.lock:
+            # One initial request per alternative. No duplicate requests for speed tests.
+            for h in hosts:
+                if h not in self.issued:
+                    break
+            else:
+                measured=[h for h in hosts if h in self.cost]
+                if measured:
+                    # A busy fast connection may be slower than an idle runner-up.
+                    h=min(measured,key=lambda x:self.cost[x]*(1+0.07*self.pending.get(x,0)))
+                else:
+                    h=hosts[0]
+            self.issued[h]=self.issued.get(h,0)+1
+            self.pending[h]=self.pending.get(h,0)+1
+            return h
+
+    def complete(self,host,seconds,size):
+        with self.lock:
+            if host not in self.pending:return
+            self.pending[host]=max(0,self.pending[host]-1)
+            if size<=0:return
+            sample=max(0.001,seconds)/(0.55+0.45*min(5,size/200000))
+            self.cost[host]=0.75*self.cost.get(host,sample)+0.25*sample
+
+routes=None
+# Remember only latency, never book IDs, cookies or response bodies.
+api_cost={}
+api_defaults=tuple(jm.JmModuleConfig.DOMAIN_API_LIST)
+
+def order_api():
+    now=time.monotonic()
+    def score(host):
+        cost,when=api_cost.get(host,(1.5,now))
+        return cost if now-when<300 else 1.5
+    jm.JmModuleConfig.DOMAIN_API_LIST=sorted(api_defaults,key=score)
+
+
 class Reply:
     def __init__(self,raw,info):
         info=json.loads(info)
@@ -93,12 +140,19 @@ class AppleHTTP(Postman):
         body=opts.get('data') or ''
         if isinstance(body,dict):body=urlencode(body,doseq=True)
         if method=='POST':headers.setdefault('Content-Type','application/x-www-form-urlencoded')
+        started=time.monotonic()
         try:
             reply=Reply(*_pocket.http(method,url,json.dumps(headers),body))
         except OSError as e:
+            if parts.hostname in api_defaults and not _pocket.cancelled():
+                api_cost[parts.hostname]=(30,time.monotonic())
             window.reduce()
             errors.append(stage+' · 网络错误 '+str(e.errno or ''))
             raise
+        if parts.hostname in api_defaults and reply.status_code==200:
+            api_cost[parts.hostname]=(time.monotonic()-started,time.monotonic())
+        if routes is not None and stage=='图片':
+            routes.complete(parts.hostname,time.monotonic()-started,len(reply.content) if reply.status_code==200 else 0)
         if reply.status_code>=500:window.reduce()
         if reply.status_code>=400:
             errors.append(stage+' · HTTP '+str(reply.status_code))
@@ -110,6 +164,20 @@ class AppleHTTP(Postman):
 Postmans.register(AppleHTTP)
 
 class Progress(jm.JmDownloader):
+    def create_client(self):
+        client=super().create_client()
+        if routes is not None and isinstance(client,jm.JmApiClient):
+            default=client._pick_domain
+            def pick(candidates,use_image_domains=False):
+                if not use_image_domains or len(candidates)<2:
+                    return default(candidates,use_image_domains)
+                with client._domain_fail_lock:
+                    fails=client._image_domain_fail_count.copy()
+                best=min(fails.get(h,0) for h in candidates)
+                return routes.pick([h for h in candidates if fails.get(h,0)==best])
+            client._pick_domain=pick
+        return client
+
     def before_album(self,album):
         global total
         super().before_album(album)
@@ -152,8 +220,9 @@ def fixture(opt):
     opt.build_jm_client=lambda *a,**kw:Local()
 
 def run(code,directory,mode=0):
-    global written,window,total
+    global written,window,total,routes
     if mode not in (0,2,4,8,12,16):mode=0
+    routes=ImageRoutes() if mode==16 else None
     window=Window(mode)
     total=0
     written=0
@@ -163,6 +232,7 @@ def run(code,directory,mode=0):
     try:
         test=code=='sample'
         if not test and not (code.isascii() and code.isdigit() and 1<=len(code)<=9 and not code.startswith('0')): raise ValueError('bad id')
+        if not test: order_api()
         opt=jm.JmOption.construct({'log':False,'dir_rule':{'base_dir':str(root),'rule':'Bd / Pid'},
           'client':{'impl':'api','postman':{'type':'apple'},'retry_times':1},
           'download':{'threading':{'photo':1,'image':mode or 10}}})

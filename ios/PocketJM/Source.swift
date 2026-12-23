@@ -45,6 +45,7 @@ enum LocalEngine {
             let dest = fm.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("smoke.txt")
             var status = "FAIL"
             do {
+                PJWarm()
                 for mode:Int32 in [0,16] {
                     let b = try download("sample",mode:mode)
                     defer { try? fm.removeItem(at:b.folder) }
@@ -117,7 +118,13 @@ struct AddOnline: View {
         let elapsed = now - started
         let n = Int(PJCount()), total = Int(PJTotal())
         let bytes = Double(PJBytes())
-        guard PJLimit() > 0, elapsed > 0.5 else { return }
+        guard elapsed > 0.4 else { return }
+        if n == 0 || PJStage() == 5 {
+            let labels = ["准备下载引擎","正在连接漫画源","正在获取作品信息","正在获取章节","正在下载首张图片","正在保存到书架"]
+            status = labels[min(5,max(0,Int(PJStage())))]
+            details = String(format:"已用 %.1f 秒",elapsed)
+            return
+        }
         samples.append((now,bytes,n))
         while samples.count > 2 && now - samples[1].time >= 5 { samples.removeFirst() }
         let first = samples[0]
@@ -162,6 +169,7 @@ struct AddOnline: View {
                 let book = try await work.value
                 let seconds = max(0.01, ProcessInfo.processInfo.systemUptime - started)
                 lastSpeed = String(format:"上次完成 %d 页 · %.1f 秒 · 平均 %.2f 页/秒",book.count,seconds,Double(book.count)/seconds)
+                lastSpeed += String(format:" · 首张 %.1f 秒",PJFirst())
                 completed(book)
                 dismiss()
             } catch {
@@ -199,14 +207,14 @@ struct AddOnline: View {
                 }
                 Section {
                     if !lastSpeed.isEmpty { Text(lastSpeed).monospacedDigit() }
-                    Text("自动模式根据速度和网络错误在 2–10 页之间调整。高并发可能增加发热和内存占用。")
+                    Text("16 并发会根据实际图片下载速度选线。自动模式在 2–10 页间调整。")
                     Label("本机运行 · jmcomic 2.7.16",systemImage:"iphone")
                     Text("下载完成后可离线阅读，也可在书架菜单导出 PDF。").foregroundStyle(.secondary)
                 }.font(.footnote)
             }.navigationTitle("编号下载")
             .toolbar { Button("关闭") { dismiss() }.disabled(job != nil) }
             .interactiveDismissDisabled(job != nil)
-            .onAppear { editing = true }
+            .onAppear { editing = true; DispatchQueue.global(qos:.userInitiated).async { PJWarm() } }
             .task {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds:400000000)
