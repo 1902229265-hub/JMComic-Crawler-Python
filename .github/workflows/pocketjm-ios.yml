@@ -8,8 +8,8 @@ permissions:
   contents: read
 jobs:
   ipa:
-    runs-on: macos-15
-    timeout-minutes: 40
+    runs-on: macos-26-intel
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: ios
