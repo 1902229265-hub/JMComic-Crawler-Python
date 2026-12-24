@@ -2,16 +2,25 @@ import SwiftUI
 
 private struct EngineResult: Decodable {
     var title:String?
-    var pages:[String]?
+    var pages:[String?]?
+    var warning:String?
     var error:String?
 }
 
 enum LocalEngine {
+    static func folder(_ code:String) -> URL {
+        Shelf.root.deletingLastPathComponent().appendingPathComponent("Resume").appendingPathComponent(code)
+    }
     static func download(_ code:String, mode:Int32 = 0) throws -> Book {
         let fm = FileManager.default
-        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let key = code == "partial" ? "sample" : code
+        guard key == "sample" || Routes.validNumber(key) == key else { throw Issue("编号无效") }
+        var dir = folder(key)
+        let old = Shelf.all().first { $0.pendingCode == key }
         try fm.createDirectory(at:dir,withIntermediateDirectories:true)
-        defer { try? fm.removeItem(at:dir) }
+        var flags = URLResourceValues()
+        flags.isExcludedFromBackup = true
+        try? dir.setResourceValues(flags)
         try Task.checkCancellation()
         let raw = PJRun(code,dir.path,mode)
         try Task.checkCancellation()
@@ -21,19 +30,38 @@ enum LocalEngine {
         var b = try Shelf.create(result.title ?? "JM "+code)
         do {
             let base = dir.resolvingSymlinksInPath().path+"/"
-            for name in pages {
+            var gaps = [Int]()
+            for entry in pages {
                 try Task.checkCancellation()
+                guard let name = entry else { gaps.append(b.count); b.count += 1; continue }
                 let url = dir.appendingPathComponent(name).resolvingSymlinksInPath()
                 guard url.path.hasPrefix(base) else { throw Issue("文件路径无效") }
-                try autoreleasepool {
+                do { try autoreleasepool {
                     let data = try Data(contentsOf:url,options:.mappedIfSafe)
                     try b.validateAndStore(data,at:b.count)
+                } } catch is Issue {
+                    gaps.append(b.count)
+                    try? fm.removeItem(at:url)
                 }
-                try? fm.removeItem(at:url)
                 b.count += 1
             }
             try Task.checkCancellation()
+            guard gaps.count < b.count else { throw Issue("没有有效图片，请重试") }
+            if !gaps.isEmpty {
+                b.pendingCode = key
+                b.missing = gaps
+                b.warning = result.warning ?? "图片损坏，请补下载"
+                if let old, old.count - (old.missing?.count ?? 0) > b.count - gaps.count {
+                    throw Issue("本次仍有缺页，已保留原书和续传进度")
+                }
+            }
             try Shelf.commit(b)
+            if let old {
+                let page = UserDefaults.standard.integer(forKey:old.key)
+                UserDefaults.standard.set(min(page,b.count-1),forKey:b.key)
+                try? fm.removeItem(at:old.folder)
+            }
+            if gaps.isEmpty { try? fm.removeItem(at:dir) }
             return b
         } catch { try? fm.removeItem(at:b.folder); throw error }
     }
@@ -46,6 +74,15 @@ enum LocalEngine {
             var status = "FAIL"
             do {
                 PJWarm()
+                try? fm.removeItem(at:folder("sample"))
+                let partial = try download("partial")
+                guard partial.missing == [1], partial.pendingCode == "sample",
+                      fm.fileExists(atPath:partial.page(2).path) else { throw Issue("Missing gap") }
+                let repaired = try download("sample")
+                guard repaired.pendingCode == nil, repaired.count == 3,
+                      !fm.fileExists(atPath:partial.folder.path),
+                      !fm.fileExists(atPath:folder("sample").path) else { throw Issue("Resume failed") }
+                try? fm.removeItem(at:repaired.folder)
                 for mode:Int32 in [0,16] {
                     let b = try download("sample",mode:mode)
                     defer { try? fm.removeItem(at:b.folder) }
@@ -84,6 +121,11 @@ enum LocalEngine {
                             let output = try await Painter.shared.apply(input,scale:factor,color:model == .paint,fast:model != .scale)
                             guard output.size.width == input.size.width * CGFloat(factor),
                                   let pixels = output.pngData(), pixels.count > 300 else { throw Issue("Invalid AI output") }
+                            if model == .paint {
+                                let coverage = Painter.colorCoverage(output)
+                                guard Painter.colorCoverage(input) < 0.001, coverage > 0.01 else { throw Issue("color test failed") }
+                                status += String(format:" chroma %.2f%%",coverage*100)
+                            }
                             let elapsed = ProcessInfo.processInfo.systemUptime - started
                             status += " " + model.rawValue + String(format:" %.3fs",elapsed)
                             if model == .lite {
@@ -97,7 +139,7 @@ enum LocalEngine {
                     guard CGPDFDocument(pdf as CFURL)?.numberOfPages == 3 else { throw Issue("pdf invalid") }
                     try? fm.removeItem(at:pdf)
                 }
-                status = "PASS: 2 x 3 pages + bookshelf + PDF + SR + color " + String(status.dropFirst(4))
+                status = "PASS: resume + 2 x 3 pages + bookshelf + PDF + SR + color " + String(status.dropFirst(4))
             } catch { status = "FAIL "+error.localizedDescription }
             try? status.write(to:dest,atomically:true,encoding:.utf8)
         }
@@ -106,6 +148,7 @@ enum LocalEngine {
 }
 
 struct AddOnline: View {
+    let initial:String
     @State private var code = ""
     @AppStorage("downloadMode") private var mode = 0
     @AppStorage("lastSpeed") private var lastSpeed = ""
@@ -167,13 +210,14 @@ struct AddOnline: View {
             defer { job = nil; stopping = false }
             do {
                 let book = try await work.value
+                if book.pendingCode != nil { completed(book); dismiss(); return }
                 let seconds = max(0.01, ProcessInfo.processInfo.systemUptime - started)
                 lastSpeed = String(format:"上次完成 %d 页 · %.1f 秒 · 平均 %.2f 页/秒",book.count,seconds,Double(book.count)/seconds)
                 lastSpeed += String(format:" · 首张 %.1f 秒",PJFirst())
                 completed(book)
                 dismiss()
             } catch {
-                status = work.isCancelled ? "已取消" : error.localizedDescription
+                status = work.isCancelled ? "已暂停，重新输入相同编号可续传" : error.localizedDescription
             }
         }
     }
@@ -193,7 +237,7 @@ struct AddOnline: View {
                     Button { if job != nil { stop() } else { run() } } label: {
                         HStack {
                             if job != nil { ProgressView() }
-                            Text(job == nil ? "下载到书架" : "停止下载")
+                            Text(job == nil ? (initial.isEmpty ? "下载到书架" : "补下载") : "暂停并保留进度")
                         }.frame(maxWidth:.infinity)
                     }.buttonStyle(.borderedProminent).disabled(stopping || (job == nil && code.isEmpty))
                     if job != nil && !stopping && !details.isEmpty {
@@ -214,7 +258,7 @@ struct AddOnline: View {
             }.navigationTitle("编号下载")
             .toolbar { Button("关闭") { dismiss() }.disabled(job != nil) }
             .interactiveDismissDisabled(job != nil)
-            .onAppear { editing = true; DispatchQueue.global(qos:.userInitiated).async { PJWarm() } }
+            .onAppear { if code.isEmpty { code = initial }; editing = initial.isEmpty; DispatchQueue.global(qos:.userInitiated).async { PJWarm() } }
             .task {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds:400000000)

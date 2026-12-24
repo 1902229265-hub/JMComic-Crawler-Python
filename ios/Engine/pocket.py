@@ -164,6 +164,15 @@ class AppleHTTP(Postman):
 Postmans.register(AppleHTTP)
 
 class Progress(jm.JmDownloader):
+    def before_photo(self,photo):
+        super().before_photo(photo)
+        self.layout[str(photo.photo_id)]=[None]*len(photo)
+        if sum(map(len,self.layout.values()))>2000:
+            blocked.set()
+            errors.append('超过 2000 页')
+            raise ValueError('limit')
+
+
     def create_client(self):
         client=super().create_client()
         if routes is not None and isinstance(client,jm.JmApiClient):
@@ -181,6 +190,8 @@ class Progress(jm.JmDownloader):
     def before_album(self,album):
         global total
         super().before_album(album)
+        self.layout={}
+        self.reasons={}
         total=album.page_count or 0
         _pocket.stats(total,window.limit)
 
@@ -197,17 +208,38 @@ class Progress(jm.JmDownloader):
     def save_page(self,image):
         global written
         if blocked.is_set() or _pocket.cancelled():raise RuntimeError('stopped')
-        result=super().download_by_image_detail(image)
-        if getattr(image,'save_path',None) and os.path.isfile(image.save_path):
-            with lock:
-                written+=os.path.getsize(image.save_path)
-                if written>1073741824 or _pocket.progress()>2000:
-                    blocked.set()
-                    errors.append('超过 1 GB 或 2000 页')
-                    raise ValueError('limit')
+        path=Path(self.option.decide_image_filepath(image))
+        if not path.resolve().is_relative_to(current_root):raise ValueError('path')
+        if path.exists():
+            try:
+                if not 0<path.stat().st_size<=33554432:raise ValueError()
+                _pocket.dimensions(path.read_bytes())
+            except (OSError,ValueError):
+                path.unlink(missing_ok=True)
+        key=(str(image.aid),image.index)
+        for attempt in range(2):
+            if blocked.is_set() or _pocket.cancelled():raise RuntimeError('stopped')
+            try:
+                result=super().download_by_image_detail(image)
+                if not 0<path.stat().st_size<=33554432:raise ValueError('size')
+                _pocket.dimensions(path.read_bytes())
+                break
+            except Exception as exc:
+                path.unlink(missing_ok=True)
+                if attempt or blocked.is_set() or _pocket.cancelled():
+                    self.reasons[key]='图片格式或内容异常' if isinstance(exc,ValueError) else '图片下载或解码失败'
+                    raise
+                time.sleep(0.25)
+        with lock:
+            written+=path.stat().st_size
+            if written>1073741824 or _pocket.progress()>2000:
+                blocked.set()
+                errors.append('超过 1 GB 或 2000 页')
+                raise ValueError('limit')
+            self.layout[key[0]][key[1]-1]=str(path.relative_to(current_root))
         return result
 
-def fixture(opt):
+def fixture(opt,partial=False):
     class Local:
         def get_album_detail(self,*a,**kw):return jm.JmAlbumDetail('1','0','Pocket JM Test',[('1','1','Test')],3,'','','0','0',0,[],[],[],[])
         def check_photo(self,p):
@@ -215,12 +247,13 @@ def fixture(opt):
             p.data_original_domain='example.invalid'
             p.data_original_0='https://example.invalid/001.png?v=0'
         def download_by_image_detail(self,image,path,**kw):
+            if partial and image.index==2:raise ValueError("test missing page")
             source=jm.JmImageTool.open_image(_pocket.sample())
             jm.JmImageTool.decode_and_save(0,source,path)
     opt.build_jm_client=lambda *a,**kw:Local()
 
 def run(code,directory,mode=0):
-    global written,window,total,routes
+    global written,window,total,routes,current_root
     if mode not in (0,2,4,8,12,16):mode=0
     routes=ImageRoutes() if mode==16 else None
     window=Window(mode)
@@ -228,26 +261,40 @@ def run(code,directory,mode=0):
     written=0
     errors.clear()
     blocked.clear()
-    root=Path(directory).resolve()
+    current_root=Path(directory).resolve()
     try:
-        test=code=='sample'
+        test=code in ('sample','partial')
         if not test and not (code.isascii() and code.isdigit() and 1<=len(code)<=9 and not code.startswith('0')): raise ValueError('bad id')
         if not test: order_api()
-        opt=jm.JmOption.construct({'log':False,'dir_rule':{'base_dir':str(root),'rule':'Bd / Pid'},
+        opt=jm.JmOption.construct({'log':False,'dir_rule':{'base_dir':str(current_root),'rule':'Bd / Pid'},
           'client':{'impl':'api','postman':{'type':'apple'},'retry_times':1},
-          'download':{'threading':{'photo':1,'image':mode or 10}}})
-        if test:fixture(opt)
-        result=jm.download_album('1' if test else code,option=opt,downloader=Progress,login=False)
+          'download':{'cache':True,'threading':{'photo':1,'image':mode or 10}}})
+        if test:fixture(opt,code=="partial")
+        result=jm.download_album('1' if test else code,option=opt,downloader=Progress,login=False,check_exception=False)
         if blocked.is_set() or _pocket.cancelled():raise RuntimeError()
-        images=[Path(p).resolve() for p in result.manifest.image_filepath_list]
-        if not images or len(images)>2000:raise ValueError()
-        chapters={str(p.photo_id):i for i,p in enumerate(result.detail)}
-        images.sort(key=lambda p:(chapters.get(p.parent.name,9999),int(p.stem) if p.stem.isdigit() else 0,p.name))
-        items=[str(p.relative_to(root)) for p in images if p.stat().st_size>0]
-        if len(items)!=len(images): raise ValueError()
-        return json.dumps({'title':str(result.detail.name)[:100],'pages':items})
+        d=result.downloader
+        pages=[]
+        lost_chapters=0
+        for photo in result.detail:
+            group=d.layout.get(str(photo.photo_id))
+            if not group:
+                lost_chapters+=1
+                pages.append(None)
+            else:
+                pages.extend(group)
+        if len(pages)>2000:raise ValueError()
+        missing=[i+1 for i,item in enumerate(pages) if not item]
+        reason=errors[-1] if errors else next(iter(d.reasons.values()),'章节信息未能获取')
+        if not any(pages):
+            return json.dumps({'error':reason+'。请重新输入相同编号续传。'})
+        note=None
+        if missing:
+            where='缺少 '+str(lost_chapters)+' 章，页数待确认' if lost_chapters else '缺 '+str(len(missing))+' 页（第 '+ '、'.join(map(str,missing[:6]))+' 页等）'
+            note=where+' · '+reason
+        return json.dumps({'title':str(result.detail.name)[:100],'pages':pages,'warning':note})
     except Exception as e:
-        if code=='sample':
+        if test:
             import traceback
             traceback.print_exc()
-        return json.dumps({'error':errors[-1] if errors else '下载引擎 · '+type(e).__name__})
+        reason=errors[-1] if errors else ('设备存储异常' if isinstance(e,OSError) else '获取作品或章节失败')
+        return json.dumps({'error':reason+'。已保留下载进度，可重新输入相同编号。'})

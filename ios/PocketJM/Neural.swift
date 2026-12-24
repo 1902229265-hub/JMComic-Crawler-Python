@@ -73,8 +73,10 @@ private final class Network {
         let v = data.bytes.assumingMemoryBound(to:Float.self)
         let rgb = ptr.assumingMemoryBound(to:UInt8.self)
         for i in 0..<m {
+            let gray:Float = paint ? (v[i]*0.299 + v[m+i]*0.587 + v[2*m+i]*0.114) : 0
             for k in 0..<3 {
-                let x = v[k*m+i]
+                let channel = v[k*m+i]
+                let x = paint ? gray + 1.32*(channel-gray) : channel
                 guard x.isFinite else { throw Issue("模型输出数值异常") }
                 rgb[i*4+k] = UInt8(min(255,max(0,x*255+0.5)))
             }
@@ -104,6 +106,18 @@ actor Painter {
         f.scale = 1; f.opaque = true; f.preferredRange = .standard
         return UIGraphicsImageRenderer(size:size,format:f).image { _ in body() }
     }
+    nonisolated static func colorCoverage(_ image:UIImage) -> Double {
+        let mode = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let img = image.cgImage, let ctx = CGContext(data:nil,width:96,height:96,bitsPerComponent:8,bytesPerRow:384,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:mode), let data = ctx.data else { return 0 }
+        ctx.draw(img,in:CGRect(x:0,y:0,width:96,height:96))
+        let p = data.assumingMemoryBound(to:UInt8.self)
+        var count = 0
+        for i in 0..<(96*96) {
+            let r = Int(p[i*4]), g = Int(p[i*4+1]), b = Int(p[i*4+2])
+            if max(r,g,b) - min(r,g,b) >= 12 { count += 1 }
+        }
+        return Double(count)/9216
+    }
     func apply(_ source:UIImage, scale:Int, color:Bool, fast:Bool = true, report:@Sendable (String,Double)->Void = {_,_ in}) throws -> UIImage {
         try Task.checkCancellation()
         let size = source.size
@@ -120,9 +134,13 @@ actor Painter {
             let shade = try colorModel.process(source,w:w,h:h,paint:true)
             try Task.checkCancellation()
             image = draw(size) {
-                source.draw(at:.zero)
-                shade.draw(in:CGRect(origin:.zero,size:size),blendMode:.color,alpha:1)
+                // Keep predicted lightness on white paper. Blend ink back in at native resolution.
+                shade.draw(in:CGRect(origin:.zero,size:size))
+                source.draw(in:CGRect(origin:.zero,size:size),blendMode:.multiply,alpha:0.83)
             }
+        }
+        if color && Self.colorCoverage(image) < 0.001 {
+            throw Issue("这页没有预测出明显颜色，已保留原图。可切换精细模式重试。")
         }
         guard scale > 1 else { return image }
         let start:Double = color ? 0.40 : 0.02

@@ -25,6 +25,7 @@ struct Home: View {
     @State private var removing: Book?
     @State private var file: SharedFile?
     @State private var importing = false
+    @State private var resumeCode = ""
     @State private var online = false
     @State private var errorText = ""
     @State private var working = ""
@@ -46,6 +47,10 @@ struct Home: View {
             VStack(alignment:.leading,spacing:9) {
                 Text(b.title).font(.headline).lineLimit(2)
                 Text("第 \(UserDefaults.standard.integer(forKey:b.key)+1) 页 / 共 \(b.count) 页").font(.caption).foregroundStyle(.secondary)
+                if let code = b.pendingCode {
+                    Text(b.warning ?? "有缺页").foregroundStyle(.orange).font(.caption)
+                    Button("补下载 · "+code) { resumeCode = code; online = true }.buttonStyle(.borderless)
+                }
                 Button("继续阅读") { opened = b }.buttonStyle(.borderless)
             }
             Spacer()
@@ -64,7 +69,7 @@ struct Home: View {
                         Label("Pocket JM",systemImage:"books.vertical.fill").font(.title2.bold()).foregroundStyle(.white)
                         HStack {
                             Button("导入 ZIP / CBZ") { importing = true }.buttonStyle(.borderedProminent).tint(.orange).foregroundColor(.black)
-                            Button("编号下载") { online = true }.buttonStyle(.bordered).tint(.white)
+                            Button("编号下载") { resumeCode = ""; online = true }.buttonStyle(.bordered).tint(.white)
                         }
                     }.padding(.vertical,10)
                 }.listRowBackground(Color(red:0.07,green:0.25,blue:0.22))
@@ -89,7 +94,7 @@ struct Home: View {
             }
         }
         .fullScreenCover(item:$opened,onDismiss:{ revision += 1 }) { Reader(book:$0) }
-        .sheet(isPresented:$online) { AddOnline { books.insert($0,at:0) } }
+        .sheet(isPresented:$online) { AddOnline(initial:resumeCode) { _ in books = Shelf.all() } }
         .sheet(item:$file) { Share(url:$0.url) }
         .alert("提示",isPresented:Binding(get:{ !errorText.isEmpty },set:{ if !$0 { errorText = "" } })) { Button("知道了") {} } message: { Text(errorText) }
         .confirmationDialog("删除本机副本？",isPresented:Binding(get:{ removing != nil },set:{ if !$0 { removing = nil } }),titleVisibility:.visible,presenting:removing) { b in
@@ -97,6 +102,9 @@ struct Home: View {
                 do {
                     try FileManager.default.removeItem(at:b.folder)
                     UserDefaults.standard.removeObject(forKey:b.key)
+                    if let code = b.pendingCode, Routes.validNumber(code) == code {
+                        try? FileManager.default.removeItem(at:LocalEngine.folder(code))
+                    }
                     books.removeAll { $0.id == b.id }
                 } catch { errorText = error.localizedDescription }
             }

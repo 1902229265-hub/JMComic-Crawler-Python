@@ -120,7 +120,7 @@ struct ReadingTools: View {
                 }.disabled(busy != nil)
             }
             Toggle("夜间阅读",isOn:$night)
-            Text("快速模式优先响应速度。上色使用低分辨率色彩层，超分输出长边最多 4096 像素。按住页面查看原图。").font(.caption).foregroundStyle(.secondary)
+            Text("快速模式优先响应速度。上色由模型预测颜色并保留原始线条，超分输出长边最多 4096 像素。按住页面查看原图。").font(.caption).foregroundStyle(.secondary)
             if busy != nil && bytes > 0 {
                 ProgressView(value:min(1,Double(bytes)/(busy == .paint ? 61700000 : 17900000)))
             }

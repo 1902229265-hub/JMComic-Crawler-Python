@@ -11,6 +11,9 @@ struct Book: Identifiable, Codable {
     let id: UUID
     let title: String
     var count: Int
+    var pendingCode:String? = nil
+    var missing:[Int]? = nil
+    var warning:String? = nil
     var folder: URL { Shelf.root.appendingPathComponent(id.uuidString) }
     var key: String { "page." + id.uuidString }
     func page(_ n: Int) -> URL { folder.appendingPathComponent(String(n)) }
@@ -26,6 +29,7 @@ struct Book: Identifiable, Codable {
         try data.write(to:page(index),options:.atomic)
     }
     func pdf() throws -> URL {
+        guard pendingCode == nil else { throw Issue("请先补齐缺页再导出 PDF") }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("PocketJM-\(id).pdf")
         let renderer = UIGraphicsPDFRenderer(bounds:CGRect(x:0,y:0,width:612,height:792))
         var failed = false
