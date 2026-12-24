@@ -6,12 +6,12 @@ enum Weights: String, CaseIterable {
         if self == .lite { return URL(string:"https://huggingface.co/skillsafe-ai/realesr-animevideov3/resolve/main/model.onnx")! }
         return URL(string:"https://huggingface.co/" + (self == .scale ?
             "deepghs/imgutils-models/resolve/main/real_esrgan/RealESRGAN_x4plus_anime_6B.onnx" :
-            "Faridzar/manga-colorization-v2-onnx/resolve/main/manga-colorize-fp16.onnx"))!
+            "Faridzar/manga-colorization-v2-onnx/resolve/main/manga-colorize-f16s.onnx"))!
     }
     var digest: String {
         if self == .lite { return "78baa685a1a92cac6e14ab2af2a8ad0ef56fa48629563b1414e3a7acc54d86e2" }
         return self == .scale ? "2648cab4c4343541c1aa291c6754e9e8edbe7a813fffc2a677423dd12cb6b7f7" :
-        "39660d0047ea6f1a0ddee6aa89054997f95ea566f4d56ff762f66dbcf1a1a7ef"
+        "c7383a3ae181d863e0df7ac8a53bbdb2b889e1df44c5a91ced14ba5f3ced483d"
     }
     var title: String { self == .scale ? "精细超分 · 17.9 MB" : "上色 · 61.7 MB" }
     var resource:URL { Bundle.main.bundleURL.appendingPathComponent(rawValue+".onnx") }
@@ -19,8 +19,9 @@ enum Weights: String, CaseIterable {
     var file: URL {
         if self == .lite { return Bundle.main.bundleURL.appendingPathComponent("PocketLite.onnx") }
         if bundled {return resource}
+        let localName = self == .paint ? "paint-f16s" : rawValue
         return FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
-            .appendingPathComponent("Models").appendingPathComponent(rawValue+".onnx")
+            .appendingPathComponent("Models").appendingPathComponent(localName+".onnx")
     }
     var ready: Bool { FileManager.default.fileExists(atPath:file.path) }
     func install(_ src: URL) throws {
@@ -49,7 +50,7 @@ private final class Network {
     init(_ weights:Weights) throws {
         model = try PJModel(path:weights.file.path)
     }
-    func process(_ img:UIImage, w:Int, h:Int, paint:Bool) throws -> UIImage {
+    func process(_ img:UIImage, w:Int, h:Int, paint:Bool, exposure:Float = 1) throws -> UIImage {
         guard let cg = img.cgImage else { throw Issue("图片无法读取") }
         let n = w*h, c = paint ? 5 : 3
         let space = CGColorSpaceCreateDeviceRGB()
@@ -59,10 +60,11 @@ private final class Network {
         ctx.draw(cg,in:CGRect(x:0,y:0,width:w,height:h))
         let px = raw.assumingMemoryBound(to:UInt8.self)
         let floats = buffer.mutableBytes.assumingMemoryBound(to:Float.self)
+        if paint { memset(buffer.mutableBytes,0,buffer.length) }
         for i in 0..<n {
             let j = i*4
             let r = Float(px[j])/255, g = Float(px[j+1])/255, b = Float(px[j+2])/255
-            if paint { floats[i] = 0.299*r + 0.587*g + 0.114*b }
+            if paint { floats[i] = exposure * (0.299*r + 0.587*g + 0.114*b) }
             else { floats[i] = r; floats[n+i] = g; floats[2*n+i] = b }
         }
         let data = try model.infer(buffer,width:w,height:h,channels:c) as NSData
@@ -106,6 +108,32 @@ actor Painter {
         f.scale = 1; f.opaque = true; f.preferredRange = .standard
         return UIGraphicsImageRenderer(size:size,format:f).image { _ in body() }
     }
+    private func merge(_ paper:UIImage,_ prediction:UIImage) throws -> UIImage {
+        guard let ink = paper.cgImage, let rgb = prediction.cgImage else { throw Issue("上色图片读取失败") }
+        let w = ink.width, h = ink.height
+        let mode = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let space = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:w*4,space:space,bitmapInfo:mode),
+              let mask = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:w,space:CGColorSpaceCreateDeviceGray(),bitmapInfo:CGImageAlphaInfo.none.rawValue),
+              let raw = ctx.data, let mono = mask.data else { throw Issue("上色内存不足") }
+        let rect = CGRect(x:0,y:0,width:w,height:h)
+        ctx.interpolationQuality = .high
+        ctx.draw(rgb,in:rect)
+        mask.draw(ink,in:rect)
+        let dst = raw.assumingMemoryBound(to:UInt8.self)
+        let line = mono.assumingMemoryBound(to:UInt8.self)
+        for i in 0..<(w*h) {
+            let gray = Int(line[i])
+            if gray >= 232 { continue }
+            let gain = 24 + gray
+            let k = 4*i
+            dst[k] = UInt8(Int(dst[k])*gain/255)
+            dst[k+1] = UInt8(Int(dst[k+1])*gain/255)
+            dst[k+2] = UInt8(Int(dst[k+2])*gain/255)
+        }
+        guard let out = ctx.makeImage() else {throw Issue("上色合成失败")}
+        return UIImage(cgImage:out)
+    }
     nonisolated static func colorCoverage(_ image:UIImage) -> Double {
         let mode = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
         guard let img = image.cgImage, let ctx = CGContext(data:nil,width:96,height:96,bitsPerComponent:8,bytesPerRow:384,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:mode), let data = ctx.data else { return 0 }
@@ -131,16 +159,20 @@ actor Painter {
             let ratio = min(1,(fast ? 352 : 640)/side)
             let w = max(128,Int(size.width*ratio/32+0.5)*32)
             let h = max(128,Int(size.height*ratio/32+0.5)*32)
-            let shade = try colorModel.process(source,w:w,h:h,paint:true)
+            var shade = try colorModel.process(source,w:w,h:h,paint:true)
             try Task.checkCancellation()
-            image = draw(size) {
-                // Keep predicted lightness on white paper. Blend ink back in at native resolution.
-                shade.draw(in:CGRect(origin:.zero,size:size))
-                source.draw(in:CGRect(origin:.zero,size:size),blendMode:.multiply,alpha:0.83)
+            if Self.colorCoverage(shade) < 0.01 {
+                report("重新分析画面明暗",0.25)
+                shade = try colorModel.process(source,w:w,h:h,paint:true,exposure:0.86)
             }
-        }
-        if color && Self.colorCoverage(image) < 0.001 {
-            throw Issue("这页没有预测出明显颜色，已保留原图。可切换精细模式重试。")
+            image = try merge(source,shade)
+            if Self.colorCoverage(image) < 0.001 {
+                #if targetEnvironment(simulator)
+                throw Issue("No color: input=\(Self.colorCoverage(source)) model=\(Self.colorCoverage(shade)) output=\(Self.colorCoverage(image))")
+                #else
+                throw Issue("这页没有预测出明显颜色，已保留原图。可切换精细模式重试。")
+                #endif
+            }
         }
         guard scale > 1 else { return image }
         let start:Double = color ? 0.40 : 0.02
