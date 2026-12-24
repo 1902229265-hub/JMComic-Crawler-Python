@@ -1,0 +1,86 @@
+name: Pocket JM Full 1.4.4
+on:
+  push:
+    branches: [pocketjm-ios]
+    paths: ['.github/workflows/full-144.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51525840892
+          name: PocketJM-unsigned
+      - name: Verify binary, bundle and validate both models
+        run: |
+          set -eu
+          export WEIGHTS="$PWD"
+          curl --retry 3 -fsSL --max-time 180 'https://huggingface.co/deepghs/imgutils-models/resolve/main/real_esrgan/RealESRGAN_x4plus_anime_6B.onnx' -o RealESRGAN_x4plus_anime_6B.onnx
+          curl --retry 3 -fsSL --max-time 180 'https://huggingface.co/Faridzar/manga-colorization-v2-onnx/resolve/main/manga-colorize-f16s.onnx' -o f16s.onnx
+          cat > NOTICE <<'EOF'
+          Manga Colorization V2 - qweasdd, ONNX conversion by Faridzar
+          MIT License
+          Copyright (c) Manga Colorization V2 and ONNX conversion contributors
+
+          Permission is hereby granted, free of charge, to any person obtaining a copy
+          of this software and associated documentation files (the "Software"), to deal
+          in the Software without restriction, including without limitation the rights
+          to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+          copies of the Software, and to permit persons to whom the Software is
+          furnished to do so, subject to the following conditions:
+
+          The above copyright notice and this permission notice shall be included in all
+          copies or substantial portions of the Software.
+
+          THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+          IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+          FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+          AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+          LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+          OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+          SOFTWARE.
+          EOF
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib,zipfile,io,plistlib,os
+          raw=Path("PocketJM-unsigned.ipa").read_bytes()
+          digest=hashlib.sha256(raw).hexdigest()
+          assert digest=="cb4b0983fe7445ad7cb423d7b69e3add1ab686f4a0606c47ecf31bfdea179a21"
+          z=zipfile.ZipFile(io.BytesIO(raw));assert z.testzip()==None
+          root='Payload/PocketJM.app/'
+          info=plistlib.loads(z.read(root+'Info.plist'))
+          print(info['CFBundleShortVersionString'],info['CFBundleVersion'],info['CFBundleIdentifier'])
+          assert info['CFBundleShortVersionString']=='1.4.4' and info['CFBundleVersion']=='9' and info['CFBundleIdentifier']=='app.pocketjm.reader'
+          assert b'check_exception=False' in z.read(root+'Embedded/pocket.py')
+          assert hashlib.sha256(z.read(root+'PocketLite.onnx')).hexdigest()=='78baa685a1a92cac6e14ab2af2a8ad0ef56fa48629563b1414e3a7acc54d86e2'
+          slim='PocketJM-1.4.4-Standard-unsigned.ipa'
+          Path(slim).write_bytes(raw)
+          ipa='PocketJM-1.4.4-Full-unsigned.ipa'
+          Path(ipa).write_bytes(raw)
+          extra={'scale.onnx':('RealESRGAN_x4plus_anime_6B.onnx','2648cab4c4343541c1aa291c6754e9e8edbe7a813fffc2a677423dd12cb6b7f7'),'paint.onnx':('f16s.onnx','c7383a3ae181d863e0df7ac8a53bbdb2b889e1df44c5a91ced14ba5f3ced483d')}
+          with zipfile.ZipFile(ipa,'a',zipfile.ZIP_DEFLATED) as out:
+           for target,(src,sha) in extra.items():
+            src=Path(os.environ['WEIGHTS'])/src
+            assert hashlib.sha256(src.read_bytes()).hexdigest()==sha
+            out.write(src,root+target)
+           out.writestr(root+'Color-License.txt',Path('NOTICE').read_bytes())
+           out.writestr(root+'ModelSources.txt','RealESRGAN x4plus Anime 6B (Xintao Wang, BSD 3-Clause): https://huggingface.co/deepghs/imgutils-models/tree/main/real_esrgan\nManga Colorization V2 (qweasdd, ONNX conversion by Faridzar): https://huggingface.co/Faridzar/manga-colorization-v2-onnx')
+          with zipfile.ZipFile(ipa) as out:
+           assert out.testzip()==None
+           for target,(_,sha) in extra.items():assert hashlib.sha256(out.read(root+target)).hexdigest()==sha
+           assert out.read(root+'PocketJM')==z.read(root+'PocketJM')
+          print(len(raw),Path(ipa).stat().st_size)
+          PY
+          sha256sum PocketJM-1.4.4-Full-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PocketJM-1.4.4-Full
+          path: PocketJM-1.4.4-Full-unsigned.ipa
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
