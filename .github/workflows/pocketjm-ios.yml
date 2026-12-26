@@ -2,7 +2,6 @@ name: Pocket JM iOS
 on:
   push:
     branches: [pocketjm-ios]
-    paths: ['ios/**', '.github/workflows/pocketjm-ios.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -150,6 +149,9 @@ jobs:
           test -f Payload/PocketJM.app/Frameworks/Python.framework/Python
           test -d Payload/PocketJM.app/python/lib/python3.13
           test -f Payload/PocketJM.app/PocketLite.onnx
+          for asset in art.onnx paint.onnx ref-encoder-fp16.onnx null-tokens.bin scale.onnx; do
+            test -s "Payload/PocketJM.app/$asset"
+          done
           plutil -lint Payload/PocketJM.app/Info.plist
           lipo Payload/PocketJM.app/PocketJM -verify_arch arm64
           ditto -c -k --keepParent Payload PocketJM-unsigned.ipa
