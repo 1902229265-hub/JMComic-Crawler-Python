@@ -2,6 +2,7 @@ name: Pocket JM iOS
 on:
   push:
     branches: [pocketjm-ios]
+    paths: ["ios/**", ".github/workflows/pocketjm-ios.yml"]
   workflow_dispatch:
 permissions:
   contents: read
