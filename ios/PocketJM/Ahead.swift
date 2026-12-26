@@ -22,11 +22,14 @@ actor Ahead {
             if bytes>240000000 {try? fm.removeItem(at:entry.0)}
         }
     }
+    static func window(_ heat:ProcessInfo.ThermalState,low:Bool)->Int {
+        if heat == .critical {return 0}
+        if low {return 1}
+        return heat == .serious ? 2:5
+    }
     static func limit()->Int {
         let p=ProcessInfo.processInfo
-        if p.thermalState == .critical {return 0}
-        if p.isLowPowerModeEnabled {return 1}
-        return p.thermalState == .serious ? 2:5
+        return window(p.thermalState,low:p.isLowPowerModeEnabled)
     }
     func prepare(_ book:Book,after index:Int,scale:Int,paint:Bool,fast:Bool) async {
         for offset in 1...5 {

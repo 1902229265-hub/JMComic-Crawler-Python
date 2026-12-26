@@ -106,6 +106,24 @@ enum LocalEngine {
                         let invalid = docs.appendingPathComponent("invalid.onnx")
                         try Data("broken".utf8).write(to:invalid)
                         guard (try? ModelImport.read(invalid)) == nil else {throw Issue("Accepted invalid weights")}
+                        guard Ahead.window(.nominal,low:false)==5,
+                              Ahead.window(.serious,low:false)==2,
+                              Ahead.window(.fair,low:true)==1,
+                              Ahead.window(.critical,low:true)==0 else {throw Issue("prefetch policy")}
+                        let testBook=Book(id:UUID(),title:"Read ahead",count:7)
+                        try fm.createDirectory(at:testBook.folder,withIntermediateDirectories:true)
+                        defer {try? fm.removeItem(at:testBook.folder)}
+                        for page in 0..<7 {try testBook.validateAndStore(input.pngData()!,at:page)}
+                        let limit=Ahead.limit()
+                        await Ahead.shared.prepare(testBook,after:0,scale:2,paint:false,fast:true)
+                        if limit == Ahead.limit() {
+                            for page in 1...6 {
+                                let key="\(testBook.id)-\(page)-2-false-true"
+                                let hit=await Ahead.shared.cached(key)
+                                guard (hit != nil) == (page<=limit) else {throw Issue("prefetch boundary")}
+                            }
+                        }
+                        status+=" ahead \(limit)"
                         await Ahead.shared.save(input,"smoke")
                         guard let stored = await Ahead.shared.cached("smoke"), stored.size == input.size else {throw Issue("cache error")}
                         let coverURL=docs.appendingPathComponent("test-cover.jpg")
