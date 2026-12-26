@@ -51,6 +51,7 @@ struct PageView: View {
     var active = false
     var fast = true
     var info:RenderProgress?
+    @Environment(\.scenePhase) private var phase
     @State private var rendered:UIImage?
     @State private var comparing = false
 
@@ -80,16 +81,20 @@ struct PageView: View {
                     .overlay {
                         if comparing { Text("原图").padding(10).background(.regularMaterial,in:Capsule()) }
                     }
-                    .task(id:key+"-\(active)") {
+                    .task(id:key+"-\(active)-\(phase == .active)") {
                         comparing = false
                         rendered = Self.cache.object(forKey:key as NSString)
-                        guard active, let info else { return }
+                        guard active, phase == .active, let info else { return }
                         info.reset()
-                        guard rendered == nil, paint || scale > 1 else { return }
+                        guard paint || scale > 1 else { return }
                         let token = info.begin(index)
                         do {
-                            try await Task.sleep(nanoseconds:170000000)
-                            let result = try await Painter.shared.apply(image,scale:scale,color:paint,fast:fast) { text,progress in
+                            if rendered == nil {rendered = await Ahead.shared.cached(key)}
+                            try Task.checkCancellation()
+                            let hit = rendered != nil
+                            if !hit {
+                            try await Task.sleep(nanoseconds:55000000)
+                            let result = try await Painter.shared.apply(image,scale:scale,color:paint,fast:fast,cover:book.page(0)) { text,progress in
                                 Task { @MainActor in
                                     if info.token == token && info.busy {
                                         info.text = text; info.value = progress
@@ -100,10 +105,18 @@ struct PageView: View {
                             guard info.token == token else { return }
                             rendered = result
                             Self.cache.setObject(result,forKey:key as NSString,cost:Int(result.size.width*result.size.height*4))
+                            }
+                            guard info.token == token else {return}
                             info.busy = false
-                            info.text = String(format:"第 %d 页已完成 · %.1f 秒",index+1,Date().timeIntervalSince(info.began))
-                            try await Task.sleep(nanoseconds:1800000000)
-                            if info.token == token { info.reset() }
+                            let ms=Int(Date().timeIntervalSince(info.began)*1000)
+                            info.text = "第 \(index+1) 页 · \(hit ? "缓存" : "处理") \(ms) ms"
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds:1300000000)
+                                if info.token == token { info.reset() }
+                            }
+                            if !hit,let finished=rendered { await Ahead.shared.save(finished,key) }
+                            try await Task.sleep(nanoseconds:120000000)
+                            await Ahead.shared.prepare(book,after:index,scale:scale,paint:paint,fast:fast)
                         } catch {
                             if !Task.isCancelled && info.token == token {
                                 info.busy = false; info.text = error.localizedDescription

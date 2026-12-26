@@ -14,5 +14,6 @@ NS_ASSUME_NONNULL_BEGIN
 @interface PJModel : NSObject
 - (nullable instancetype)initWithPath:(NSString *)path error:(NSError **)error;
 - (nullable NSData *)infer:(NSMutableData *)data width:(NSInteger)w height:(NSInteger)h channels:(NSInteger)c error:(NSError **)error;
+- (nullable NSArray<NSData *> *)predict:(NSArray<NSData *> *)buffers width:(NSInteger)w height:(NSInteger)h error:(NSError **)error;
 @end
 NS_ASSUME_NONNULL_END

@@ -45,11 +45,11 @@ enum ModelImport {
             guard (1...2).contains(items.count) else {throw Issue("请选择含有 1 或 2 个 ONNX 文件的模型 ZIP 包。")}
             for item in items {
                 try Task.checkCancellation()
-                guard item.uncompressedSize <= 65000000 else {throw Issue("模型大小不符。")}
+                guard item.uncompressedSize <= 70000000 else {throw Issue("模型大小不符。")}
                 var data = Data()
                 let crc = try zip.extract(item) { part in
                     try Task.checkCancellation()
-                    guard data.count + part.count <= 65000000 else {throw Issue("解压文件过大。")}
+                    guard data.count + part.count <= 70000000 else {throw Issue("解压文件过大。")}
                     data.append(part)
                 }
                 guard crc == item.checksum else {throw Issue("ZIP 文件已损坏，请重新下载。")}

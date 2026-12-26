@@ -6,20 +6,20 @@ enum Weights: String, CaseIterable {
         if self == .lite { return URL(string:"https://huggingface.co/skillsafe-ai/realesr-animevideov3/resolve/main/model.onnx")! }
         return URL(string:"https://huggingface.co/" + (self == .scale ?
             "deepghs/imgutils-models/resolve/main/real_esrgan/RealESRGAN_x4plus_anime_6B.onnx" :
-            "Faridzar/manga-colorization-v2-onnx/resolve/main/manga-colorize-f16s.onnx"))!
+            "PianoNic/ColorUNet-Manga-61M/resolve/effe966e86dcdb563dbdb9bf071a8991d5ccd26e/onnx/colorizer-ref-fp16.onnx"))!
     }
     var digest: String {
         if self == .lite { return "78baa685a1a92cac6e14ab2af2a8ad0ef56fa48629563b1414e3a7acc54d86e2" }
         return self == .scale ? "2648cab4c4343541c1aa291c6754e9e8edbe7a813fffc2a677423dd12cb6b7f7" :
-        "c7383a3ae181d863e0df7ac8a53bbdb2b889e1df44c5a91ced14ba5f3ced483d"
+        "c8014245e7554be78849da3013dbf6c1d4603bce2acc4b873e061a46bb91f44e"
     }
-    var title: String { self == .scale ? "精细超分 · 17.9 MB" : "上色 · 61.7 MB" }
+    var title: String { self == .scale ? "精细超分 · 17.9 MB" : "上色 · 122.35 MB" }
     var resource:URL { Bundle.main.bundleURL.appendingPathComponent(rawValue+".onnx") }
     var bundled:Bool { self == .lite || FileManager.default.fileExists(atPath:resource.path) }
     var file: URL {
         if self == .lite { return Bundle.main.bundleURL.appendingPathComponent("PocketLite.onnx") }
         if bundled {return resource}
-        let localName = self == .paint ? "paint-f16s" : rawValue
+        let localName = self == .paint ? "paint-ref150" : rawValue
         return FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
             .appendingPathComponent("Models").appendingPathComponent(localName+".onnx")
     }
@@ -108,32 +108,7 @@ actor Painter {
         f.scale = 1; f.opaque = true; f.preferredRange = .standard
         return UIGraphicsImageRenderer(size:size,format:f).image { _ in body() }
     }
-    private func merge(_ paper:UIImage,_ prediction:UIImage) throws -> UIImage {
-        guard let ink = paper.cgImage, let rgb = prediction.cgImage else { throw Issue("上色图片读取失败") }
-        let w = ink.width, h = ink.height
-        let mode = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-        let space = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:w*4,space:space,bitmapInfo:mode),
-              let mask = CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:w,space:CGColorSpaceCreateDeviceGray(),bitmapInfo:CGImageAlphaInfo.none.rawValue),
-              let raw = ctx.data, let mono = mask.data else { throw Issue("上色内存不足") }
-        let rect = CGRect(x:0,y:0,width:w,height:h)
-        ctx.interpolationQuality = .high
-        ctx.draw(rgb,in:rect)
-        mask.draw(ink,in:rect)
-        let dst = raw.assumingMemoryBound(to:UInt8.self)
-        let line = mono.assumingMemoryBound(to:UInt8.self)
-        for i in 0..<(w*h) {
-            let gray = Int(line[i])
-            if gray >= 232 { continue }
-            let gain = 24 + gray
-            let k = 4*i
-            dst[k] = UInt8(Int(dst[k])*gain/255)
-            dst[k+1] = UInt8(Int(dst[k+1])*gain/255)
-            dst[k+2] = UInt8(Int(dst[k+2])*gain/255)
-        }
-        guard let out = ctx.makeImage() else {throw Issue("上色合成失败")}
-        return UIImage(cgImage:out)
-    }
+    private let ai = PageAI()
     nonisolated static func colorCoverage(_ image:UIImage) -> Double {
         let mode = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
         guard let img = image.cgImage, let ctx = CGContext(data:nil,width:96,height:96,bitsPerComponent:8,bytesPerRow:384,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:mode), let data = ctx.data else { return 0 }
@@ -146,34 +121,17 @@ actor Painter {
         }
         return Double(count)/9216
     }
-    func apply(_ source:UIImage, scale:Int, color:Bool, fast:Bool = true, report:@Sendable (String,Double)->Void = {_,_ in}) throws -> UIImage {
+    func apply(_ source:UIImage, scale:Int, color:Bool, fast:Bool = true, cover:URL? = nil, report:@Sendable (String,Double)->Void = {_,_ in}) throws -> UIImage {
         try Task.checkCancellation()
         let size = source.size
         let side = max(size.width,size.height)
         var image = source
         if color {
-            report("加载上色模型",0.02)
-            let colorModel = try net(.paint)
-            try Task.checkCancellation()
-            report("分析画面颜色",0.10)
-            let ratio = min(1,(fast ? 352 : 640)/side)
-            let w = max(128,Int(size.width*ratio/32+0.5)*32)
-            let h = max(128,Int(size.height*ratio/32+0.5)*32)
-            var shade = try colorModel.process(source,w:w,h:h,paint:true)
-            try Task.checkCancellation()
-            if Self.colorCoverage(shade) < 0.01 {
-                report("重新分析画面明暗",0.25)
-                shade = try colorModel.process(source,w:w,h:h,paint:true,exposure:0.86)
-            }
-            image = try merge(source,shade)
-            if Self.colorCoverage(image) < 0.001 {
-                #if targetEnvironment(simulator)
-                throw Issue("No color: input=\(Self.colorCoverage(source)) model=\(Self.colorCoverage(shade)) output=\(Self.colorCoverage(image))")
-                #else
-                throw Issue("这页没有预测出明显颜色，已保留原图。可切换精细模式重试。")
-                #endif
-            }
+            report("分析颜色与首图",0.1)
+            image=try ai.paint(source,cover:cover,fast:fast)
+            if Self.colorCoverage(image)<0.001 {throw Issue("本页颜色不明显，请试试精细模式")}
         }
+        if fast && scale==2 {return try ai.double(image,report:report)}
         guard scale > 1 else { return image }
         let start:Double = color ? 0.40 : 0.02
         report(fast ? "加载轻量超分" : "加载精细超分",start)

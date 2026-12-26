@@ -1,3 +1,4 @@
+#import <TargetConditionals.h>
 #import "EngineBridge.h"
 #include "onnxruntime_c_api.h"
 
@@ -32,11 +33,29 @@
         return nil;
     }
     OrtSessionOptions *opts=NULL;
+    BOOL art=[path.lastPathComponent isEqualToString:@"art.onnx"];
     BOOL ok=RUN(CreateEnv(ORT_LOGGING_LEVEL_ERROR,"PocketJM",&env))
         && RUN(CreateSessionOptions(&opts))
         && RUN(SetIntraOpNumThreads(opts,3))
         && RUN(DisableCpuMemArena(opts))
-        && RUN(CreateSession(env,path.fileSystemRepresentation,opts,&model))
+        && RUN(GetAllocatorWithDefaultOptions(&allocator));
+    if (ok && art) {
+        ok=RUN(AddFreeDimensionOverrideByName(opts,"H",256)) && RUN(AddFreeDimensionOverrideByName(opts,"W",256));
+    }
+#if !TARGET_OS_SIMULATOR
+    if (ok && art && ![NSUserDefaults.standardUserDefaults boolForKey:@"artCPU"]) {
+        const char *keys[]={"ModelFormat","MLComputeUnits"};
+        const char *vals[]={"MLProgram","ALL"};
+        OrtStatus *st=api->SessionOptionsAppendExecutionProvider(opts,"CoreML",keys,vals,2);
+        if (!st) st=api->CreateSession(env,path.fileSystemRepresentation,opts,&model);
+        if (st) {
+            api->ReleaseStatus(st);
+            api->ReleaseSessionOptions(opts); opts=NULL;
+            ok=RUN(CreateSessionOptions(&opts)) && RUN(SetIntraOpNumThreads(opts,3));
+        }
+    }
+#endif
+    ok=ok && (model || RUN(CreateSession(env,path.fileSystemRepresentation,opts,&model)))
         && RUN(GetAllocatorWithDefaultOptions(&allocator))
         && RUN(SessionGetInputName(model,0,allocator,&inputName))
         && RUN(SessionGetOutputName(model,0,allocator,&outputName));
@@ -71,5 +90,37 @@
     if (tensor) api->ReleaseValue(tensor);
     if (info) api->ReleaseMemoryInfo(info);
     return out;
+}
+- (NSArray<NSData *> *)predict:(NSArray<NSData *> *)buffers width:(NSInteger)w height:(NSInteger)h error:(NSError **)error {
+    BOOL ref=buffers.count==1;
+    size_t n=ref?1:4, m=ref?2:1;
+    const char *names[]={"gray","small","tokens","brake"}, *outs[]={"rgb","brake"};
+    if (ref) { names[0]="ref"; outs[0]="tokens"; }
+    int64_t dims[][4]={{1,ref?3:1,h,w},{1,1,h,w},{1,64,256},{1}};
+    size_t ranks[]={4,4,3,1}, sizes[]={ref?16384:(size_t)(3*w*h),1};
+    OrtValue *t[4]={0}, *y[2]={0};
+    const OrtValue *args[4]={0};
+    OrtMemoryInfo *mem=NULL;
+    NSMutableArray *result=[NSMutableArray array];
+    BOOL ok=buffers.count==n && RUN(CreateCpuMemoryInfo(OrtArenaAllocator,OrtMemTypeDefault,&mem));
+    for (size_t i=0;ok && i<n;i++) {
+        ok=RUN(CreateTensorWithDataAsOrtValue(mem,(void *)buffers[i].bytes,buffers[i].length,dims[i],ranks[i],ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,&t[i]));
+        args[i]=t[i];
+    }
+    if (ok) ok=RUN(Run(model,NULL,names,args,n,outs,m,y));
+    for (size_t i=0;ok && i<m;i++) {
+        OrtTensorTypeAndShapeInfo *shape=NULL;
+        ONNXTensorElementDataType type; size_t count=0; void *bytes=NULL;
+        ok=RUN(GetTensorTypeAndShape(y[i],&shape)) && RUN(GetTensorElementType(shape,&type))
+          && type==ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT && RUN(GetTensorShapeElementCount(shape,&count))
+          && count==sizes[i] && RUN(GetTensorMutableData(y[i],&bytes));
+        if(ok) [result addObject:[NSData dataWithBytes:bytes length:count*4]];
+        if(shape) api->ReleaseTensorTypeAndShapeInfo(shape);
+    }
+    for(size_t i=0;i<n;i++) if(t[i]) api->ReleaseValue(t[i]);
+    for(size_t i=0;i<m;i++) if(y[i]) api->ReleaseValue(y[i]);
+    if(mem) api->ReleaseMemoryInfo(mem);
+    if(!ok && error && !*error) *error=[NSError errorWithDomain:@"PocketJM" code:4 userInfo:nil];
+    return ok?result:nil;
 }
 @end

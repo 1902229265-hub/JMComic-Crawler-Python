@@ -116,13 +116,13 @@ struct ReadingTools: View {
                 Toggle("AI 自动上色",isOn:$paint)
             } else {
                 Button { load(.paint) } label: {
-                    Label("获取上色模型 · 61.7 MB",systemImage:"arrow.down.circle").frame(maxWidth:.infinity,minHeight:34)
+                    Label("获取上色模型 · 66.1 MB",systemImage:"arrow.down.circle").frame(maxWidth:.infinity,minHeight:34)
                 }.disabled(busy != nil)
             }
             Toggle("夜间阅读",isOn:$night)
-            Text("快速模式优先响应速度。上色由模型预测颜色并保留原始线条，超分输出长边最多 4096 像素。按住页面查看原图。").font(.caption).foregroundStyle(.secondary)
+            Text("快速 2× 使用 ArtCNN。上色参考彩色首图。预处理后 5 页，发热时减至 2 页，低电量模式 1 页。按住页面查看原图。").font(.caption).foregroundStyle(.secondary)
             if busy != nil && bytes > 0 {
-                ProgressView(value:min(1,Double(bytes)/(busy == .paint ? 61700000 : 17900000)))
+                ProgressView(value:min(1,Double(bytes)/(busy == .paint ? 66122218 : 17900000)))
             }
             if !message.isEmpty { Text(message).font(.footnote.bold()) }
             if busy != nil && task != nil { Button("取消下载"){task?.cancel()}.buttonStyle(.bordered) }
@@ -149,7 +149,7 @@ struct ReadingTools: View {
                         HStack {
                             VStack(alignment:.leading) {
                                 Text(w.title)
-                                Text(w == .scale ? "Real-ESRGAN Anime 6B" : "Manga Colorization V2").font(.caption).foregroundStyle(.secondary)
+                                Text(w == .scale ? "Real-ESRGAN Anime 6B" : "ColorUNet · 彩色首图参考").font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
                             if w.bundled {

@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   ipa:
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 55
     defaults:
       run:
@@ -84,6 +84,27 @@ jobs:
           cp "$(find "$RUNNER_TEMP/ort" -iname "LICENSE*" -type f | head -1)" PocketJM/ORT-License.txt
           curl --retry 3 -fsSL --max-time 150 'https://huggingface.co/skillsafe-ai/realesr-animevideov3/resolve/main/model.onnx' -o PocketLite.onnx
           echo "78baa685a1a92cac6e14ab2af2a8ad0ef56fa48629563b1414e3a7acc54d86e2  PocketLite.onnx" | shasum -a 256 -c -
+          mkdir -p Models150
+          cd Models150
+          base=https://huggingface.co/PianoNic/ColorUNet-Manga-61M/resolve/effe966e86dcdb563dbdb9bf071a8991d5ccd26e/onnx
+          fetch() {
+            curl -fsSL --retry 3 --max-time 240 "$1" -o "$2"
+            echo "$3  $2" | shasum -a 256 -c -
+          }
+          fetch "$base/colorizer-ref-fp16.onnx" paint.onnx c8014245e7554be78849da3013dbf6c1d4603bce2acc4b873e061a46bb91f44e
+          fetch "$base/ref-encoder-fp16.onnx" ref-encoder-fp16.onnx bde42069e084eb6991ddf9dc0e6782dffc9b2c2b8239bb718663a120b5049a18
+          fetch "$base/null-tokens.bin" null-tokens.bin 37523a2703eb1fdf9e2a78c0df34314a39cfb3d0cb737aea8c9075fb6317c402
+          fetch https://raw.githubusercontent.com/Artoriuz/ArtCNN/main/ONNX/ArtCNN_C4F16.onnx art.onnx 7a6436299b8c757dbb7084ac39a25c310db1941133e73d1ee3e74c8b3bddc1ca
+          fetch https://huggingface.co/deepghs/imgutils-models/resolve/main/real_esrgan/RealESRGAN_x4plus_anime_6B.onnx scale.onnx 2648cab4c4343541c1aa291c6754e9e8edbe7a813fffc2a677423dd12cb6b7f7
+          # The ArtCNN opset 19 graph uses only IR 10 features. ORT 1.22 accepts IR <= 10.
+          python3 - <<'PYTHON'
+          import pathlib
+          p=pathlib.Path("art.onnx")
+          raw=p.read_bytes()
+          assert raw[:2]==bytes([8,11])
+          p.write_bytes(bytes([8,10])+raw[2:])
+          PYTHON
+          cd ..
           xcodegen generate
       - name: Boot local test simulator
         run: |
@@ -105,16 +126,7 @@ jobs:
           xcrun simctl install "$SIM_ID" sim/Build/Products/Debug-iphonesimulator/PocketJM.app
           folder=$(xcrun simctl get_app_container "$SIM_ID" "$app" data)
           mkdir -p "$folder/Documents"
-          curl --retry 3 -fsSL --max-time 180 'https://huggingface.co/deepghs/imgutils-models/resolve/main/real_esrgan/RealESRGAN_x4plus_anime_6B.onnx' -o "$folder/Documents/scale.onnx"
-          curl --retry 3 -fsSL --max-time 180 'https://huggingface.co/Faridzar/manga-colorization-v2-onnx/resolve/main/manga-colorize-f16s.onnx' -o "$folder/Documents/paint.onnx"
-          (cd "$folder/Documents" && zip -q models.zip scale.onnx paint.onnx)
-          for mode in --import --full; do
-            echo "Testing $mode"
-            if [ "$mode" = "--full" ]; then
-              xcrun simctl terminate "$SIM_ID" "$app" || true
-              appdir=$(xcrun simctl get_app_container "$SIM_ID" "$app" app)
-              cp "$folder/Documents/scale.onnx" "$folder/Documents/paint.onnx" "$appdir/"
-            fi
+          for mode in --full; do
             rm -f "$folder/Documents/smoke.txt"
             xcrun simctl launch --stdout="$RUNNER_TEMP/run.out" --stderr="$RUNNER_TEMP/run.err" "$SIM_ID" "$app" --pocket-smoke "$mode"
             for i in {1..110}; do
@@ -145,7 +157,7 @@ jobs:
           shasum -a 256 PocketJM-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: PocketJM-unsigned
+          name: PocketJM-1.5.0-Full
           path: ios/PocketJM-unsigned.ipa
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 14

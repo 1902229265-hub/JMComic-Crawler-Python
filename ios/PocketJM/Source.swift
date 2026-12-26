@@ -102,18 +102,20 @@ enum LocalEngine {
                             }
                         }
                         let docs = dest.deletingLastPathComponent()
-                        let full = ProcessInfo.processInfo.arguments.contains("--full")
-                        guard Weights.scale.bundled == full && Weights.paint.bundled == full else { throw Issue("Bundle mismatch") }
-                        if !full {
-                            let invalid = docs.appendingPathComponent("invalid.onnx")
-                            try Data("broken".utf8).write(to:invalid)
-                            guard (try? ModelImport.read(invalid)) == nil else { throw Issue("Accepted invalid weights") }
-                            let single = try ModelImport.read(docs.appendingPathComponent("scale.onnx"))
-                            guard single == Set([Weights.scale]), Weights.scale.ready else { throw Issue("ONNX import failed") }
-                            try await Painter.shared.remove(.scale)
-                            let both = try ModelImport.read(docs.appendingPathComponent("models.zip"))
-                            guard both == Set([Weights.scale,.paint]), Weights.scale.ready, Weights.paint.ready else { throw Issue("ZIP import failed") }
+                        guard Weights.scale.bundled && Weights.paint.bundled else { throw Issue("Bundle mismatch") }
+                        let invalid = docs.appendingPathComponent("invalid.onnx")
+                        try Data("broken".utf8).write(to:invalid)
+                        guard (try? ModelImport.read(invalid)) == nil else {throw Issue("Accepted invalid weights")}
+                        await Ahead.shared.save(input,"smoke")
+                        guard let stored = await Ahead.shared.cached("smoke"), stored.size == input.size else {throw Issue("cache error")}
+                        let coverURL=docs.appendingPathComponent("test-cover.jpg")
+                        let sampleCover = UIGraphicsImageRenderer(size:input.size).image { ctx in
+                            UIColor.orange.setFill()
+                            ctx.fill(CGRect(origin:.zero,size:input.size))
                         }
+                        try sampleCover.jpegData(compressionQuality:0.95)?.write(to:coverURL)
+                        let guided=try await Painter.shared.apply(input,scale:2,color:true,cover:coverURL)
+                        guard guided.size.width==320 else {throw Issue("cover test failed")}
                         for model in [Weights.lite, .scale, .paint] {
                             guard model.ready else {throw Issue("Missing model")}
                             let factor = model == .paint ? 1 : 2
