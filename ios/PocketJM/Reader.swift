@@ -8,6 +8,34 @@ final class RenderProgress: ObservableObject {
     @Published var output:(String,UIImage)?
     @Published var summary=""
     let queue=Ahead()
+    var turn:(Int,Double)?
+    var origin="activation"
+    var started=0.0
+    var attempt=""
+    var displayed=false
+    func markTurn(_ index:Int) {
+        if turn?.0 != index {turn=(index,PageTiming.now)}
+    }
+    func measure(_ index:Int) {
+        if let turn,turn.0==index {
+            started=turn.1
+            origin="turn"
+        } else {
+            started=PageTiming.now
+            origin="activation"
+        }
+        turn=nil
+        displayed=false
+        attempt=""
+    }
+    @MainActor func presented(_ stamp:Double,_ expected:UUID,_ index:Int) {
+        guard token==expected,page==index,!displayed,!attempt.isEmpty,stamp>=started else {return}
+        displayed=true
+        let elapsed=PageTiming.ms(stamp-started)
+        let line="display p=\(index+1) attempt=\(attempt) revision=\(revision) origin=\(origin) totalMs=\(elapsed) endpoint=refreshEstimate"
+        text+="\n\(origin=="turn" ? "翻页" : "激活")至显示 ≈ \(elapsed) ms"
+        Task {await queue.displayLog(line)}
+    }
     var revision=0
     var token = UUID()
     var page = -1
@@ -30,7 +58,7 @@ struct ProgressGlass: View {
                 if info.busy { ProgressView().tint(.white) }
                 VStack(alignment:.leading,spacing:5) {
                     HStack {
-                        Text(info.text).lineLimit(2)
+                        Text(info.text).lineLimit(info.busy ? 2 : nil).fixedSize(horizontal:false,vertical:true)
                         if info.busy {
                             Text(info.began,style:.timer).monospacedDigit().fixedSize()
                         }
@@ -79,6 +107,13 @@ struct PageView: View {
                         if rendered != nil { comparing = down }
                     })
                     .overlay {
+                        if active,!comparing,let output=info.output,output.0==key,
+                           rendered === output.1,!info.displayed {
+                            let stamp=info.token
+                            PageFrameProbe { [weak info] time in
+                                info?.presented(time,stamp,index)
+                            }.id(stamp).frame(maxWidth:.infinity,maxHeight:.infinity).allowsHitTesting(false)
+                        }
                         if comparing { Text("原图").padding(10).background(.regularMaterial,in:Capsule()) }
                     }
                     .onChange(of:key) { _ in
@@ -93,15 +128,19 @@ struct PageView: View {
         }.task(id:book.id) {
             let path = book.page(index)
             let size = cover ? 420 : 2950
-            let decoded = await Task.detached(priority:.userInitiated) { () -> UIImage? in
+            let timed = await Task.detached(priority:.userInitiated) { () -> (UIImage?,Double) in
+                let begin=PageTiming.now
                 let params = [kCGImageSourceCreateThumbnailFromImageAlways:true,
                               kCGImageSourceCreateThumbnailWithTransform:true,
                               kCGImageSourceThumbnailMaxPixelSize:size] as CFDictionary
                 guard let s = CGImageSourceCreateWithURL(path as CFURL,nil),
-                      let img = CGImageSourceCreateThumbnailAtIndex(s,0,params) else { return nil }
-                return UIImage(cgImage:img)
+                      let img = CGImageSourceCreateThumbnailAtIndex(s,0,params) else { return (nil,PageTiming.now-begin) }
+                return (UIImage(cgImage:img),PageTiming.now-begin)
             }.value
-            if !Task.isCancelled { image = decoded }
+            if !Task.isCancelled { image = timed.0 }
+            if !cover {
+                await info.queue.displayLog("readerDecode p=\(index+1) readerDecodeMs=\(PageTiming.ms(timed.1)) ok=\(timed.0 != nil) cancelled=\(Task.isCancelled)")
+            }
         }.onDisappear { image = nil; rendered = nil }
     }
 }
@@ -131,6 +170,7 @@ struct Reader: View {
         return PageJob(id:book.id,index:current,scale:scale,paint:paint,fast:fast,coreML:paint && coreML)
     }
     @MainActor private func schedule(_ next:PageJob?) {
+        if let next {info.measure(next.index)} else {info.turn=nil}
         info.revision+=1
         let revision=info.revision
         let queue=info.queue
@@ -145,10 +185,11 @@ struct Reader: View {
             await queue.focus(b,next,revision:revision) { [weak state] event in
                 guard let state, state.token == token,let next else {return}
                 switch event {
-                case .ready(let image,let detail):
+                case .ready(let image,let detail,let attempt):
+                    state.attempt=attempt
                     state.output=(next.key,image)
                     state.busy=false
-                    state.text="第 \(next.index+1) 页 · "+detail
+                    state.text="第 \(next.index+1) 页 · 耗时 ms\n"+detail
                 case .failed(let message):
                     state.busy=false
                     state.text=message
@@ -177,6 +218,7 @@ struct Reader: View {
                 .onTapGesture { clean.toggle() }
                 .onPreferenceChange(Offsets.self) { offsets in
                     guard restored, let i = offsets.filter({ $0.value < 115 }).keys.max() else { return }
+                    if current != i {info.markTurn(i)}
                     current = i
                     UserDefaults.standard.set(i,forKey:book.key)
                 }.onAppear {
@@ -214,15 +256,16 @@ struct Reader: View {
                         }.padding().background(.regularMaterial)
                         Spacer()
                         HStack {
-                            Button { proxy.scrollTo(max(0,current-1),anchor:.top) } label: { Image(systemName:"chevron.left") }
+                            Button { let target=max(0,current-1); if target != current {info.markTurn(target)}; proxy.scrollTo(target,anchor:.top) } label: { Image(systemName:"chevron.left") }
                             if book.count>1 {
                                 Slider(value:Binding(get:{ Double(current) },set:{ n in
+                                    if current != Int(n) {info.markTurn(Int(n))}
                                     current = Int(n)
                                     proxy.scrollTo(Int(n),anchor:.top)
                                 }),in:0...Double(book.count-1),step:1)
                             }
                             Text("\(current+1)/\(book.count)").font(.caption.monospacedDigit())
-                            Button { proxy.scrollTo(min(book.count-1,current+1),anchor:.top) } label: { Image(systemName:"chevron.right") }
+                            Button { let target=min(book.count-1,current+1); if target != current {info.markTurn(target)}; proxy.scrollTo(target,anchor:.top) } label: { Image(systemName:"chevron.right") }
                         }.padding().background(.regularMaterial)
                     }
                 }

@@ -130,6 +130,14 @@ enum LocalEngine {
                                 guard (hit != nil) == (page<=limit) else {throw Issue("prefetch boundary")}
                             }
                         }
+                        let cold=await q.log()
+                        guard cold.contains("cacheHit=false"),cold.contains("disk=ok"),cold.contains("decodeMs=") else {throw Issue("cold timing")}
+                        let warm=Ahead()
+                        await warm.focus(testBook,first,revision:1){_ in}
+                        await warm.idle()
+                        let warmLog=await warm.log()
+                        guard warmLog.contains("cacheHit=true tier=disk"),warmLog.contains("samMs=- generatorMs=- compositeMs=- saveMs=-") else {throw Issue("cache timing")}
+                        status+=" timing-miss+disk"
                         status+=" ahead \(limit)"
                         try await q.save(input,"smoke")
                         guard let stored = await q.cached("smoke"), stored.size == input.size else {throw Issue("cache error")}
@@ -137,7 +145,11 @@ enum LocalEngine {
                         try await Ahead().exercise(testBook)
                         status+=" priority+retain+skip+stale-save"
                         #endif
-                        let guided=try await Painter.shared.apply(input,scale:1,color:true,fast:false)
+                        let fine=PageTiming()
+                        let guided=try await Painter.shared.measured(input,job:cpu,cover:testBook.page(0),timing:fine,report:{_,_ in}).0
+                        guard let sam=fine.sam,let gen=fine.generator,let ort=fine.ort,
+                              sam>0,gen>0,abs(sam+gen-ort)<0.00001,(fine.composite ?? 0)>0 else {throw Issue("SAM timing")}
+                        status+=" timing-SAM+generator+blend"
                         guard guided.size == input.size, Painter.colorCoverage(guided)>0.01 else {throw Issue("SAM color test failed")}
                         status+=" SAM512 + fast384"
                         try await ColorTrace.smoke(testBook.page(0))
@@ -146,10 +158,13 @@ enum LocalEngine {
                             guard model.ready else {throw Issue("Missing model")}
                             let factor = model == .paint ? 1 : 2
                             let started = ProcessInfo.processInfo.systemUptime
-                            let output = try await Painter.shared.apply(input,scale:factor,color:model == .paint,fast:model != .scale)
+                            let quick=PageTiming()
+                            let output = try await Painter.shared.apply(input,scale:factor,color:model == .paint,fast:model != .scale,timing:quick)
                             guard output.size.width == input.size.width * CGFloat(factor),
                                   let pixels = output.pngData(), pixels.count > 300 else { throw Issue("Invalid AI output") }
                             if model == .paint {
+                                guard quick.sam==nil,(quick.generator ?? 0)>0,(quick.composite ?? 0)>0 else {throw Issue("fast timing")}
+                                status+=" timing-fast"
                                 let coverage = Painter.colorCoverage(output)
                                 guard Painter.colorCoverage(input) < 0.001, coverage > 0.01 else { throw Issue("color test failed") }
                                 status += String(format:" chroma %.2f%%",coverage*100)

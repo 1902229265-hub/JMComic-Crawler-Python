@@ -19,7 +19,7 @@ struct PageJob:Hashable {
 }
 
 enum PageEvent {
-    case ready(UIImage,String)
+    case ready(UIImage,String,String)
     case failed(String)
     case progress(String,Double)
     case ahead(String)
@@ -29,6 +29,8 @@ actor Ahead {
     typealias Send = @MainActor @Sendable (PageEvent)->Void
     private let memory = NSCache<NSString,UIImage>()
     private var lines=[String]()
+    private var metrics=[PageJob:PageTiming]()
+    func displayLog(_ line:String) {record(line)}
     private var pending=[PageJob]()
     private var running:PageJob?
     private var current:PageJob?
@@ -101,7 +103,7 @@ actor Ahead {
         guard attempts.count==5,log().contains("skip lowChroma") else {throw Issue("low chroma retried")}
     }
     #endif
-    private func predict(_ img:UIImage,_ j:PageJob,_ book:Book) async throws -> (UIImage,Int) {
+    private func predict(_ img:UIImage,_ j:PageJob,_ book:Book,_ timing:PageTiming) async throws -> (UIImage,Int) {
         #if targetEnvironment(simulator)
         if fixture {
             attempts.append(j.index)
@@ -110,7 +112,7 @@ actor Ahead {
             return (img,0)
         }
         #endif
-        return try await Painter.shared.measured(img,job:j,cover:book.page(0)) { text,fraction in
+        return try await Painter.shared.measured(img,job:j,cover:book.page(0),timing:timing) { text,fraction in
             Task { await self.report(j,text,fraction) }
         }
     }
@@ -138,6 +140,7 @@ actor Ahead {
         let range=(0...cap).map{job.at(job.index+$0)}
         for old in pending where !range.contains(old) {
             record("cancel outOfRange \(old.label)")
+            metrics[old]=nil
             queued[old]=nil
         }
         completed.formIntersection(range)
@@ -151,6 +154,7 @@ actor Ahead {
                 continue
             }
             if queued[j] == nil {
+                metrics[j]=PageTiming()
                 queued[j]=now
                 record("enqueue \(j.label)")
             } else { record("retain \(j.label)") }
@@ -158,15 +162,19 @@ actor Ahead {
         }
         status()
     }
-    private func hit(_ j:PageJob)->Bool {
+    private func hit(_ j:PageJob,_ timing:PageTiming)->Bool {
         let start=now
         let ram=memory.object(forKey:j.key as NSString)
-        guard let image=ram ?? cached(j.key) else {return false}
+        let found=ram ?? cached(j.key)
+        timing.cache+=now-start
+        guard let image=found else {return false}
+        timing.tier=ram == nil ? "disk":"memory"
         let elapsed=ms(start)
         let type=ram == nil ? "磁盘" : "内存"
         record("hit \(j.label) cache=\(type) readMs=\(elapsed)")
         completed.insert(j)
-        if current == j {send(.ready(image,"\(type)缓存读取 \(elapsed) ms"))}
+        record("timing \(j.label) \(timing.log)")
+        if current == j {send(.ready(image,timing.details,timing.id))}
         return true
     }
     func focus(_ book:Book,_ job:PageJob?,revision:Int,send callback:@escaping Send) {
@@ -176,6 +184,7 @@ actor Ahead {
         current=job
         guard let job else {
             for old in pending {record("cancel inactive \(old.label)")}
+            metrics.removeAll()
             pending=[]; queued=[:]; completed=[]; failed=[]
             record("policy inactive window=0")
             return
@@ -185,7 +194,10 @@ actor Ahead {
         failed.remove(job)
         plan(job,policy(job,count))
         // A cached page need not wait behind an unrelated prediction.
-        if pending.first == job && hit(job) {
+        let probe=metrics[job] ?? PageTiming()
+        probe.queue=max(0,now-(queued[job] ?? now)-probe.cache)
+        if pending.first == job && hit(job,probe) {
+            metrics[job]=nil
             pending.removeFirst()
             queued[job]=nil
             record("complete cached \(job.label)")
@@ -205,7 +217,10 @@ actor Ahead {
             if limit != cap {plan(target,limit)}
             guard !pending.isEmpty else {return}
             let j=pending.removeFirst()
-            let waited=ms(queued.removeValue(forKey:j) ?? now)
+            let timing=metrics.removeValue(forKey:j) ?? PageTiming()
+            let enqueued=queued.removeValue(forKey:j) ?? now
+            timing.queue=max(0,now-enqueued-timing.cache)
+            let waited=ms(enqueued)
             record("start \(j.label) waitMs=\(waited) current=\(target.index+1)")
             if j.paint && low.contains(j.index) {
                 failed.insert(j)
@@ -214,30 +229,36 @@ actor Ahead {
                 status()
                 continue
             }
-            if hit(j) {
+            if hit(j,timing) {
                 record("complete cached \(j.label)")
                 status()
                 continue
             }
             running=j
             do {
+                let decodeStart=now
                 guard book.missing?.contains(j.index) != true,
                       let img=PageAI.thumbnail(book.page(j.index),limit:2950) else {
                     throw Issue("原图缺失或损坏，请补下载")
                 }
+                timing.decode=now-decodeStart
                 record("source \(j.label) local=true size=\(img.size)")
                 let start=now
-                let result=try await predict(img,j,book)
+                let result=try await predict(img,j,book,timing)
                 let elapsed=ms(start)
                 let image=result.0
+                let saveStart=now
                 memory.setObject(image,forKey:j.key as NSString,cost:Int(image.size.width*image.size.height*4))
-                do {try save(image,j.key)}
-                catch {record("diskFailure \(j.label) code=\((error as NSError).code)")}
+                do {try save(image,j.key);timing.disk="ok"}
+                catch {timing.disk="failed";record("diskFailure \(j.label) code=\((error as NSError).code)")}
+                timing.save=now-saveStart
                 // Never discard a completed prediction when the reader moves.
                 completed.insert(j)
                 record("complete \(j.label) inferMs=\(result.1) processMs=\(elapsed) stale=\(j != current)")
-                if current == j {send(.ready(image,"\(j.provider) 推理 \(result.1) ms · 处理 \(elapsed) ms"))}
+                record("timing \(j.label) \(timing.log)")
+                if current == j {send(.ready(image,timing.details,timing.id))}
             } catch {
+                record("timing failed \(j.label) \(timing.log)")
                 if error is LowChroma {low.insert(j.index)}
                 failed.insert(j)
                 record("fail \(j.label) type=\(type(of:error)) code=\((error as NSError).code)")

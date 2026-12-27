@@ -90,9 +90,10 @@ private final class Network {
 
 actor Painter {
     // apply is synchronous. All ORT Run calls stay on this thread.
-    func measured(_ source:UIImage,job:PageJob,cover:URL,report:@Sendable (String,Double)->Void) throws -> (UIImage,Int) {
+    func measured(_ source:UIImage,job:PageJob,cover:URL,timing:PageTiming,report:@Sendable (String,Double)->Void) throws -> (UIImage,Int) {
         PJResetTimer()
-        let image=try apply(source,scale:job.scale,color:job.paint,fast:job.fast,coreML:job.coreML,cover:cover,report:report)
+        defer {timing.ort=PJPredictionSeconds()}
+        let image=try apply(source,scale:job.scale,color:job.paint,fast:job.fast,coreML:job.coreML,cover:cover,timing:timing,report:report)
         return (image,Int(PJPredictionSeconds()*1000))
     }
     static let shared = Painter()
@@ -130,14 +131,14 @@ actor Painter {
         }
         return Double(count)/9216
     }
-    func apply(_ source:UIImage, scale:Int, color:Bool, fast:Bool = true, coreML:Bool = false, cover:URL? = nil, report:@Sendable (String,Double)->Void = {_,_ in}) throws -> UIImage {
+    func apply(_ source:UIImage, scale:Int, color:Bool, fast:Bool = true, coreML:Bool = false, cover:URL? = nil, timing:PageTiming? = nil, report:@Sendable (String,Double)->Void = {_,_ in}) throws -> UIImage {
         try Task.checkCancellation()
         let size = source.size
         let side = max(size.width,size.height)
         var image = source
         if color {
             report(fast ? "快速上色" : "精细上色 · SAM 识别",0.1)
-            image=try ai.paint(source,cover:cover,fast:fast,coreML:coreML)
+            image=try ai.paint(source,cover:cover,fast:fast,coreML:coreML,timing:timing)
             if Self.colorCoverage(image)<0.001 {throw LowChroma()}
         }
         if fast && scale==2 {return try ai.double(image,report:report)}
