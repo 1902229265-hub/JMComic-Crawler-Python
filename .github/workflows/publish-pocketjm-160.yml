@@ -1,0 +1,36 @@
+name: Publish verified Pocket JM 1.6.0
+on:
+  push:
+    branches: [pocketjm-ios]
+    paths: ['.github/workflows/publish-pocketjm-160.yml']
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    if: github.repository == '1902229265-hub/JMComic-Crawler-Python'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify original archive and publish unsigned iPhone package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api repos/1902229265-hub/JMComic-Crawler-Python/actions/artifacts/17955648253/zip > build.zip
+          echo '410be47d01a1eb4ccfbae885c37378cbd9d104d8dcefa428a6b03fbe6619e3c2  build.zip' | sha256sum -c -
+          ipa=PocketJM-1.6.0-Full-unsigned.ipa
+          unzip -p build.zip PocketJM-unsigned.ipa > "$ipa"
+          echo "9432e837ec1a3c08a5e91476e5158a1f14b9e91488035fc4786d96c41d2d6ff5  $ipa" | sha256sum -c -
+          unzip -tq "$ipa"
+          cat > release.md <<'NOTES'
+          iPhone 完整版（Build 11，未签名）。请下载 Assets 中的 .ipa 文件，签名后安装。建议先备份书架。
+
+          阅读器右上角菜单 → 超分与上色 → 开启 AI 自动上色。快速档长边 384，精细档 512 + SAM。两档共用权重并取代旧版封面参考方式。预处理最多 5 页。精细档内存需求较高，建议先试快速档。已通过模拟器离线测试，未实测 iPhone 速度。
+
+          上色模型来自 [sharky172 / Manga Light Colorizer](https://huggingface.co/sharky172/manga-light-colorizer)，Pocket JM 对生成器和 SAM 编码器的大型浮点权重进行了按通道 INT8 量化。上色模型及其修改版按 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) 提供，仅供非商业用途，转载请署名并按相同许可共享。其他组件遵循各自许可。
+
+          SHA-256: 9432e837ec1a3c08a5e91476e5158a1f14b9e91488035fc4786d96c41d2d6ff5
+          NOTES
+          gh release create pocketjm-ios-v1.6.0 "$ipa" --target 5e902f3f02594b55fd3c599e6e03ffd9af725e99 --latest=false --title "Pocket JM 1.6.0 · iOS" --notes-file release.md
