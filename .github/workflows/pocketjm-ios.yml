@@ -71,14 +71,9 @@ jobs:
                   except OSError:
                       if attempt==3: raise
                       time.sleep(4*(attempt+1))
-          tag = '3.13-b19'
-          api = 'https://api.github.com/repos/beeware/Python-Apple-support/releases/tags/'+tag
-          release = json.loads(get(api))
-          asset, = [x for x in release['assets'] if '-iOS-support.' in x['name'] and x['name'].endswith('.tar.gz')]
-          print(asset['name'],asset['size'])
-          data = get(asset['browser_download_url'])
-          assert len(data)==asset['size']
-          if asset.get('digest'): assert asset['digest']=='sha256:'+hashlib.sha256(data).hexdigest()
+          data = get('https://github.com/beeware/Python-Apple-support/releases/download/3.13-b19/Python-3.13-iOS-support.b19.tar.gz')
+          if len(data)!=34533213 or hashlib.sha256(data).hexdigest()!='f1d27dc103e12726381d23e564dca490ebd5ded1ef3d207dce8cdd2deff1dbb7':
+              raise ValueError('Unexpected Python iOS support archive')
           pathlib.Path('support.tar.gz').write_bytes(data)
           PYTHON
           tar xzf support.tar.gz
