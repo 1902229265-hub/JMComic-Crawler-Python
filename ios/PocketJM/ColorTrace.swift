@@ -50,7 +50,13 @@ final class ColorTrace {
         var v=[UInt8](repeating:0,count:w*h)
         for i in v.indices {
             let r=p[4*i],g=p[4*i+1],b=p[4*i+2]
-            if light {v[i]=UInt8((30*Int(r)+59*Int(g)+11*Int(b))/100)}
+            if light {
+                let red:Int=Int(r)*30
+                let green:Int=Int(g)*59
+                let blue:Int=Int(b)*11
+                let weighted:Int=red+green+blue
+                v[i]=UInt8(weighted/100)
+            }
             else {v[i]=max(r,g,b)-min(r,g,b)}
         }
         return v
