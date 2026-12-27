@@ -29,6 +29,9 @@ double PJPredictionSeconds(void) { return predictionSeconds; }
 }
 #define RUN(x) [self check:api->x error:error]
 - (instancetype)initWithPath:(NSString *)path error:(NSError **)error {
+    return [self initWithPath:path accelerate:NO error:error];
+}
+- (instancetype)initWithPath:(NSString *)path accelerate:(BOOL)accelerate error:(NSError **)error {
     self = [super init];
     if (!self) return nil;
     api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
@@ -45,6 +48,16 @@ double PJPredictionSeconds(void) { return predictionSeconds; }
         && RUN(GetAllocatorWithDefaultOptions(&allocator));
     if (ok && art) {
         ok=RUN(AddFreeDimensionOverrideByName(opts,"H",256)) && RUN(AddFreeDimensionOverrideByName(opts,"W",256));
+    }
+    if (ok && accelerate) {
+#if TARGET_OS_SIMULATOR
+        if (error) *error=[NSError errorWithDomain:@"PocketJM" code:4 userInfo:@{NSLocalizedDescriptionKey:@"请在真机测试 Core ML"}];
+        ok=NO;
+#else
+        const char *keys[]={"ModelFormat","MLComputeUnits"};
+        const char *vals[]={"MLProgram","ALL"};
+        ok=RUN(SessionOptionsAppendExecutionProvider(opts,"CoreML",keys,vals,2));
+#endif
     }
 #if !TARGET_OS_SIMULATOR
     if (ok && art && ![NSUserDefaults.standardUserDefaults boolForKey:@"artCPU"]) {

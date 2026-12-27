@@ -22,6 +22,7 @@ private struct Frost:ViewModifier {
 
 struct ReadingTools: View {
     let queue:Ahead
+    @AppStorage("colorML170") private var coreML=false
     @State private var diagnostics=""
     @Binding var scale:Int
     @Binding var paint:Bool
@@ -181,6 +182,12 @@ struct ReadingTools: View {
                 } header:{Text("本机模型")} footer:{
                     Text("所有图像处理都在本机完成。内置模型无需导入，精细模式处理较慢。")
                 }
+                #if !targetEnvironment(simulator)
+                Section("上色后端") {
+                    Toggle("尝试 Core ML 加速",isOn:$coreML)
+                    Text("实验选项，默认关闭。快速上色及精细识别分别尝试使用 Core ML，部分运算可能仍由 CPU 完成。切换后请用同一页对比推理时间和画质。").font(.caption)
+                }
+                #endif
                 Section("本次阅读诊断") {
                     Button("生成队列日志") { Task { diagnostics=await queue.log() } }
                     if !diagnostics.isEmpty { ShareLink(item:diagnostics) { Label("分享日志",systemImage:"square.and.arrow.up") } }

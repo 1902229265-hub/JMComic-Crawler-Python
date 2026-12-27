@@ -5,8 +5,9 @@ final class PageAI {
     private var art:PJModel?
     private var color:PJModel?
     private var sam:PJModel?
+    private var accelerated=false
     private func model(_ name:String) throws -> PJModel {
-        try PJModel(path:Bundle.main.bundleURL.appendingPathComponent(name+".onnx").path)
+        try PJModel(path:Bundle.main.bundleURL.appendingPathComponent(name+".onnx").path,accelerate:accelerated && name != "art")
     }
     private func pixels(_ image:UIImage,_ w:Int,_ h:Int) throws -> [UInt8] {
         var rgba=[UInt8](repeating:255,count:w*h*4)
@@ -28,7 +29,12 @@ final class PageAI {
         (Float(a[i])*0.299 + Float(a[i+1])*0.587 + Float(a[i+2])*0.114)/255
     }
     private func byte(_ x:Float)->UInt8 { UInt8(max(0,min(255,x*255+0.5))) }
-    func paint(_ source:UIImage,cover:URL?,fast:Bool) throws -> UIImage {
+    func paint(_ source:UIImage,cover:URL?,fast:Bool,coreML:Bool) throws -> UIImage {
+        if accelerated != coreML {
+            color=nil
+            sam=nil
+            accelerated=coreML
+        }
         try Task.checkCancellation()
         if fast { sam=nil }
         if color == nil {color=try model("paint")}

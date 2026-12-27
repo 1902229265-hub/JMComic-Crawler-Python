@@ -114,6 +114,10 @@ enum LocalEngine {
                         try fm.createDirectory(at:testBook.folder,withIntermediateDirectories:true)
                         defer {try? fm.removeItem(at:testBook.folder)}
                         for page in 0..<7 {try testBook.validateAndStore(input.pngData()!,at:page)}
+                        let cpu=PageJob(id:testBook.id,index:0,scale:1,paint:true,fast:false)
+                        var accelerated=cpu
+                        accelerated.coreML=true
+                        guard cpu.key != accelerated.key,accelerated.at(1).coreML else {throw Issue("provider key collision")}
                         let q=Ahead()
                         let first=PageJob(id:testBook.id,index:0,scale:2,paint:false,fast:true)
                         let p=ProcessInfo.processInfo

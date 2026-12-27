@@ -55,13 +55,14 @@ struct PageView: View {
     var paint = false
     var active = false
     var fast = true
+    var coreML=false
     @ObservedObject var info=RenderProgress()
     @Environment(\.scenePhase) private var phase
     @State private var rendered:UIImage?
     @State private var comparing = false
 
 
-    private var key:String { PageJob(id:book.id,index:index,scale:scale,paint:paint,fast:fast).key }
+    private var key:String { PageJob(id:book.id,index:index,scale:scale,paint:paint,fast:fast,coreML:paint && coreML).key }
     @State private var image: UIImage?
     var body: some View {
         Group {
@@ -116,6 +117,7 @@ struct Reader: View {
     @Environment(\.scenePhase) private var phase
     @State private var current = 0
     @StateObject private var info = RenderProgress()
+    @AppStorage("colorML170") private var coreML=false
     @AppStorage("quickAI") private var fast = true
     @State private var tools = false
     @State private var translating = false
@@ -126,7 +128,7 @@ struct Reader: View {
     @Environment(\.dismiss) var dismiss
     private var job:PageJob? {
         guard restored,phase == .active,!tools,!translating,(paint || scale>1),current>=0,current<book.count else {return nil}
-        return PageJob(id:book.id,index:current,scale:scale,paint:paint,fast:fast)
+        return PageJob(id:book.id,index:current,scale:scale,paint:paint,fast:fast,coreML:paint && coreML)
     }
     @MainActor private func schedule(_ next:PageJob?) {
         info.revision+=1
@@ -163,7 +165,7 @@ struct Reader: View {
                 ScrollView {
                     LazyVStack(spacing:0) {
                         ForEach(0..<book.count,id:\.self) { i in
-                            PageView(book:book,index:i,scale:scale,paint:paint,active:current == i && !tools && !translating,fast:fast,info:info)
+                            PageView(book:book,index:i,scale:scale,paint:paint,active:current == i && !tools && !translating,fast:fast,coreML:coreML,info:info)
                                 .background(GeometryReader { g in
                                     Color.clear.preference(key:Offsets.self,value:[i:g.frame(in:.named("pages")).minY])
                                 }).id(i)

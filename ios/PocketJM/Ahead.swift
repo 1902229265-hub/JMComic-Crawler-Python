@@ -11,9 +11,11 @@ struct PageJob:Hashable {
     let scale:Int
     let paint:Bool
     let fast:Bool
-    var key:String { "\(id)-\(index)-\(scale)-\(paint)-\(fast)-2950-light160-sam512-sr160" }
-    var label:String { "p=\(index+1) key=\(SHA256.hash(data:Data(key.utf8)).prefix(6).map{String(format:"%02x",$0)}.joined()) fast=\(fast) paint=\(paint) scale=\(scale)" }
-    func at(_ i:Int)->Self { Self(id:id,index:i,scale:scale,paint:paint,fast:fast) }
+    var coreML=false
+    var provider:String { paint ? (coreML ? "CoreML-EP" : "CPU") : "SR" }
+    var key:String { "\(id)-\(index)-\(scale)-\(paint)-\(fast)-2950-light160-sam512-sr160-\(provider)" }
+    var label:String { "p=\(index+1) key=\(SHA256.hash(data:Data(key.utf8)).prefix(6).map{String(format:"%02x",$0)}.joined()) fast=\(fast) paint=\(paint) scale=\(scale) colorProvider=\(provider)" }
+    func at(_ i:Int)->Self { Self(id:id,index:i,scale:scale,paint:paint,fast:fast,coreML:coreML) }
 }
 
 enum PageEvent {
@@ -234,12 +236,15 @@ actor Ahead {
                 // Never discard a completed prediction when the reader moves.
                 completed.insert(j)
                 record("complete \(j.label) inferMs=\(result.1) processMs=\(elapsed) stale=\(j != current)")
-                if current == j {send(.ready(image,"推理 \(result.1) ms · 处理 \(elapsed) ms"))}
+                if current == j {send(.ready(image,"\(j.provider) 推理 \(result.1) ms · 处理 \(elapsed) ms"))}
             } catch {
                 if error is LowChroma {low.insert(j.index)}
                 failed.insert(j)
                 record("fail \(j.label) type=\(type(of:error)) code=\((error as NSError).code)")
-                if j == current {send(.failed(error.localizedDescription))}
+                if j == current {
+                    let hint=j.coreML && !(error is LowChroma) ? " · 可关闭 Core ML 重试" : ""
+                    send(.failed(error.localizedDescription+hint))
+                }
             }
             running=nil
             status()
