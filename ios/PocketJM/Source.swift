@@ -114,18 +114,25 @@ enum LocalEngine {
                         try fm.createDirectory(at:testBook.folder,withIntermediateDirectories:true)
                         defer {try? fm.removeItem(at:testBook.folder)}
                         for page in 0..<7 {try testBook.validateAndStore(input.pngData()!,at:page)}
-                        let limit=Ahead.limit()
-                        await Ahead.shared.prepare(testBook,after:0,scale:2,paint:false,fast:true)
-                        if limit == Ahead.limit() {
-                            for page in 1...6 {
-                                let key="\(testBook.id)-\(page)-2-false-true"
-                                let hit=await Ahead.shared.cached(key)
+                        let q=Ahead()
+                        let first=PageJob(id:testBook.id,index:0,scale:2,paint:false,fast:true)
+                        let p=ProcessInfo.processInfo
+                        let limit=Ahead.window(p.thermalState,low:p.isLowPowerModeEnabled)
+                        await q.focus(testBook,first,revision:1){_ in}
+                        await q.idle()
+                        if limit == Ahead.window(p.thermalState,low:p.isLowPowerModeEnabled) {
+                            for page in 0...6 {
+                                let hit=await q.cached(first.at(page).key)
                                 guard (hit != nil) == (page<=limit) else {throw Issue("prefetch boundary")}
                             }
                         }
                         status+=" ahead \(limit)"
-                        await Ahead.shared.save(input,"smoke")
-                        guard let stored = await Ahead.shared.cached("smoke"), stored.size == input.size else {throw Issue("cache error")}
+                        try await q.save(input,"smoke")
+                        guard let stored = await q.cached("smoke"), stored.size == input.size else {throw Issue("cache error")}
+                        #if targetEnvironment(simulator)
+                        try await Ahead().exercise(testBook)
+                        status+=" priority+retain+skip+stale-save"
+                        #endif
                         let guided=try await Painter.shared.apply(input,scale:1,color:true,fast:false)
                         guard guided.size == input.size, Painter.colorCoverage(guided)>0.01 else {throw Issue("SAM color test failed")}
                         status+=" SAM512 + fast384"

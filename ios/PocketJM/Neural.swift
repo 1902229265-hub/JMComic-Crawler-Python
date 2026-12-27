@@ -89,6 +89,12 @@ private final class Network {
 }
 
 actor Painter {
+    // apply is synchronous. All ORT Run calls stay on this thread.
+    func measured(_ source:UIImage,job:PageJob,cover:URL,report:@Sendable (String,Double)->Void) throws -> (UIImage,Int) {
+        PJResetTimer()
+        let image=try apply(source,scale:job.scale,color:job.paint,fast:job.fast,cover:cover,report:report)
+        return (image,Int(PJPredictionSeconds()*1000))
+    }
     static let shared = Painter()
     private var nets = [Weights:Network]()
     func remove(_ w:Weights) throws {
@@ -129,7 +135,7 @@ actor Painter {
         if color {
             report(fast ? "快速上色" : "精细上色 · SAM 识别",0.1)
             image=try ai.paint(source,cover:cover,fast:fast)
-            if Self.colorCoverage(image)<0.001 {throw Issue("本页颜色不明显，请试试精细模式")}
+            if Self.colorCoverage(image)<0.001 {throw LowChroma()}
         }
         if fast && scale==2 {return try ai.double(image,report:report)}
         guard scale > 1 else { return image }

@@ -1,7 +1,7 @@
 name: Pocket JM iOS
 on:
   push:
-    branches: [pocketjm-ios]
+    branches: [pocketjm-ios-1.7.0]
     paths: ["ios/**", ".github/workflows/pocketjm-ios.yml"]
   workflow_dispatch:
 permissions:
@@ -191,7 +191,7 @@ jobs:
           shasum -a 256 PocketJM-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: PocketJM-1.6.0-Full
+          name: PocketJM-1.7.0-Full
           path: ios/PocketJM-unsigned.ipa
           if-no-files-found: error
           retention-days: 14

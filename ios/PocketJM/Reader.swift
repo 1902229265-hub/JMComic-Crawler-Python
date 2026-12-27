@@ -5,6 +5,10 @@ final class RenderProgress: ObservableObject {
     @Published var text = ""
     @Published var value:Double = 0
     @Published var busy = false
+    @Published var output:(String,UIImage)?
+    @Published var summary=""
+    let queue=Ahead()
+    var revision=0
     var token = UUID()
     var page = -1
     var began = Date()
@@ -31,6 +35,7 @@ struct ProgressGlass: View {
                             Text(info.began,style:.timer).monospacedDigit().fixedSize()
                         }
                     }
+                    if !info.summary.isEmpty { Text(info.summary).foregroundStyle(.mint) }
                     if info.busy { ProgressView(value:info.value).tint(.mint) }
                 }
                 Spacer(minLength:0)
@@ -50,19 +55,13 @@ struct PageView: View {
     var paint = false
     var active = false
     var fast = true
-    var info:RenderProgress?
+    @ObservedObject var info=RenderProgress()
     @Environment(\.scenePhase) private var phase
     @State private var rendered:UIImage?
     @State private var comparing = false
 
 
-    private var key:String { "\(book.id)-\(index)-\(scale)-\(paint)-\(fast)" }
-    private static let cache:NSCache<NSString,UIImage> = {
-        let c = NSCache<NSString,UIImage>()
-        c.totalCostLimit = 84000000
-        c.countLimit = 3
-        return c
-    }()
+    private var key:String { PageJob(id:book.id,index:index,scale:scale,paint:paint,fast:fast).key }
     @State private var image: UIImage?
     var body: some View {
         Group {
@@ -81,47 +80,12 @@ struct PageView: View {
                     .overlay {
                         if comparing { Text("原图").padding(10).background(.regularMaterial,in:Capsule()) }
                     }
-                    .task(id:key+"-\(active)-\(phase == .active)") {
-                        comparing = false
-                        rendered = Self.cache.object(forKey:key as NSString)
-                        guard active, phase == .active, let info else { return }
-                        info.reset()
-                        guard paint || scale > 1 else { return }
-                        let token = info.begin(index)
-                        do {
-                            if rendered == nil {rendered = await Ahead.shared.cached(key)}
-                            try Task.checkCancellation()
-                            let hit = rendered != nil
-                            if !hit {
-                            try await Task.sleep(nanoseconds:55000000)
-                            let result = try await Painter.shared.apply(image,scale:scale,color:paint,fast:fast,cover:book.page(0)) { text,progress in
-                                Task { @MainActor in
-                                    if info.token == token && info.busy {
-                                        info.text = text; info.value = progress
-                                    }
-                                }
-                            }
-                            try Task.checkCancellation()
-                            guard info.token == token else { return }
-                            rendered = result
-                            Self.cache.setObject(result,forKey:key as NSString,cost:Int(result.size.width*result.size.height*4))
-                            }
-                            guard info.token == token else {return}
-                            info.busy = false
-                            let ms=Int(Date().timeIntervalSince(info.began)*1000)
-                            info.text = "第 \(index+1) 页 · \(hit ? "缓存" : "处理") \(ms) ms"
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds:1300000000)
-                                if info.token == token { info.reset() }
-                            }
-                            if !hit,let finished=rendered { await Ahead.shared.save(finished,key) }
-                            try await Task.sleep(nanoseconds:120000000)
-                            await Ahead.shared.prepare(book,after:index,scale:scale,paint:paint,fast:fast)
-                        } catch {
-                            if !Task.isCancelled && info.token == token {
-                                info.busy = false; info.text = error.localizedDescription
-                            }
-                        }
+                    .onChange(of:key) { _ in
+                        comparing=false
+                        rendered=info.output?.0 == key ? info.output?.1 : nil
+                    }
+                    .onReceive(info.$output) { item in
+                        if let item,item.0 == key {rendered=item.1}
                     }
             }
             else { Color.secondary.opacity(0.08).aspectRatio(0.72,contentMode:.fit).overlay(ProgressView()) }
@@ -149,6 +113,7 @@ struct Offsets: PreferenceKey {
 struct Reader: View {
     let book: Book
     @AppStorage("night") var night = false
+    @Environment(\.scenePhase) private var phase
     @State private var current = 0
     @StateObject private var info = RenderProgress()
     @AppStorage("quickAI") private var fast = true
@@ -159,6 +124,39 @@ struct Reader: View {
     @State private var clean = false
     @State private var restored = false
     @Environment(\.dismiss) var dismiss
+    private var job:PageJob? {
+        guard restored,phase == .active,!tools,!translating,(paint || scale>1),current>=0,current<book.count else {return nil}
+        return PageJob(id:book.id,index:current,scale:scale,paint:paint,fast:fast)
+    }
+    @MainActor private func schedule(_ next:PageJob?) {
+        info.revision+=1
+        let revision=info.revision
+        let queue=info.queue
+        let b=book
+        info.reset()
+        info.summary=""
+        info.output=nil
+        if let next { _=info.begin(next.index) }
+        let token=info.token
+        let state=info
+        Task {
+            await queue.focus(b,next,revision:revision) { [weak state] event in
+                guard let state, state.token == token,let next else {return}
+                switch event {
+                case .ready(let image,let detail):
+                    state.output=(next.key,image)
+                    state.busy=false
+                    state.text="第 \(next.index+1) 页 · "+detail
+                case .failed(let message):
+                    state.busy=false
+                    state.text=message
+                case .progress(let message,let value):
+                    if state.busy {state.text=message; state.value=value}
+                case .ahead(let text): state.summary=text
+                }
+            }
+        }
+    }
     var body: some View {
         ScrollViewReader { proxy in
             ZStack {
@@ -228,8 +226,12 @@ struct Reader: View {
                 }
             }
         }.background(night ? Color.black : Color(uiColor:.systemBackground))
+        .onChange(of:job) { schedule($0) }
+        .onReceive(NotificationCenter.default.publisher(for:ProcessInfo.thermalStateDidChangeNotification)) { _ in schedule(job) }
+        .onReceive(NotificationCenter.default.publisher(for:.NSProcessInfoPowerStateDidChange)) { _ in schedule(job) }
+        .onDisappear { schedule(nil) }
         .preferredColorScheme(night ? .dark : nil).statusBarHidden(clean)
-        .sheet(isPresented:$tools) { ReadingTools(scale:$scale,paint:$paint,night:$night,fast:$fast).presentationDetents([.fraction(0.80),.large]).presentationDragIndicator(.visible) }
+        .sheet(isPresented:$tools) { ReadingTools(queue:info.queue,scale:$scale,paint:$paint,night:$night,fast:$fast).presentationDetents([.fraction(0.80),.large]).presentationDragIndicator(.visible) }
         .sheet(isPresented:$translating) { if #available(iOS 18.0,*) { PageTranslation(url:book.page(current)) } }
     }
 }

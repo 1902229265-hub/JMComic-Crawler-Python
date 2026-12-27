@@ -1,4 +1,6 @@
 #import <Foundation/Foundation.h>
+FOUNDATION_EXPORT void PJResetTimer(void);
+FOUNDATION_EXPORT double PJPredictionSeconds(void);
 NS_ASSUME_NONNULL_BEGIN
 FOUNDATION_EXPORT NSString *PJRun(NSString *code, NSString *directory, int mode);
 FOUNDATION_EXPORT void PJWarm(void);

@@ -21,6 +21,8 @@ private struct Frost:ViewModifier {
 }
 
 struct ReadingTools: View {
+    let queue:Ahead
+    @State private var diagnostics=""
     @Binding var scale:Int
     @Binding var paint:Bool
     @Binding var night:Bool
@@ -178,6 +180,11 @@ struct ReadingTools: View {
 
                 } header:{Text("本机模型")} footer:{
                     Text("所有图像处理都在本机完成。内置模型无需导入，精细模式处理较慢。")
+                }
+                Section("本次阅读诊断") {
+                    Button("生成队列日志") { Task { diagnostics=await queue.log() } }
+                    if !diagnostics.isEmpty { ShareLink(item:diagnostics) { Label("分享日志",systemImage:"square.and.arrow.up") } }
+                    Text("记录页码、温控、缓存及推理时间。退出阅读器后清除。").font(.caption)
                 }
                 Section("翻译") {
                     Text("点阅读页右上角的文字气泡图标（iOS 18 起）。通过系统文字识别和翻译生成简中对照，可能需要下载系统语言包。").font(.footnote)

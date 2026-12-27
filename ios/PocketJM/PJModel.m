@@ -2,6 +2,10 @@
 #import "EngineBridge.h"
 #include "onnxruntime_c_api.h"
 
+static _Thread_local double predictionSeconds;
+void PJResetTimer(void) { predictionSeconds=0; }
+double PJPredictionSeconds(void) { return predictionSeconds; }
+
 @implementation PJModel {
     const OrtApi *api;
     OrtEnv *env;
@@ -75,7 +79,10 @@
         RUN(CreateTensorWithDataAsOrtValue(info,data.mutableBytes,data.length,dims,4,ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,&tensor))) {
         const OrtValue *values[]={tensor};
         ONNXTensorElementDataType type;
-        if (RUN(Run(model,NULL,inputs,values,1,outputs,1,&result))
+        double started=NSProcessInfo.processInfo.systemUptime;
+        BOOL predicted=RUN(Run(model,NULL,inputs,values,1,outputs,1,&result));
+        predictionSeconds+=NSProcessInfo.processInfo.systemUptime-started;
+        if (predicted
             && RUN(GetTensorTypeAndShape(result,&shape))
             && RUN(GetTensorElementType(shape,&type))
             && RUN(GetTensorShapeElementCount(shape,&count))
@@ -108,7 +115,11 @@
         ok=RUN(CreateTensorWithDataAsOrtValue(mem,(void *)buffers[i].bytes,buffers[i].length,dims[i],ranks[i],ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,&t[i]));
         args[i]=t[i];
     }
-    if (ok) ok=RUN(Run(model,NULL,names,args,n,outs,m,y));
+    if (ok) {
+        double started=NSProcessInfo.processInfo.systemUptime;
+        ok=RUN(Run(model,NULL,names,args,n,outs,m,y));
+        predictionSeconds+=NSProcessInfo.processInfo.systemUptime-started;
+    }
     for (size_t i=0;ok && i<m;i++) {
         OrtTensorTypeAndShapeInfo *shape=NULL;
         ONNXTensorElementDataType type; size_t count=0; void *bytes=NULL;
