@@ -29,7 +29,7 @@ final class PageAI {
         (Float(a[i])*0.299 + Float(a[i+1])*0.587 + Float(a[i+2])*0.114)/255
     }
     private func byte(_ x:Float)->UInt8 { UInt8(max(0,min(255,x*255+0.5))) }
-    func paint(_ source:UIImage,cover:URL?,fast:Bool,coreML:Bool) throws -> UIImage {
+    func paint(_ source:UIImage,cover:URL?,fast:Bool,coreML:Bool,trace:ColorTrace?=nil) throws -> UIImage {
         if accelerated != coreML {
             color=nil
             sam=nil
@@ -45,6 +45,9 @@ final class PageAI {
         var p=try pixels(source,w,h)
         var a=[Float](repeating:0,count:n)
         for i in 0..<n {a[i]=2*luma(p,i*4)-1}
+        if let trace {
+            try trace.png(try bitmap(a.map{byte(($0+1)/2)},w,h,true),"02-input")
+        }
         var features:[Data]
         if fast {
             features=[Data(count:256*(h/16)*(w/16)*4),Data(count:256*(h/32)*(w/32)*4)]
@@ -63,6 +66,10 @@ final class PageAI {
         try Task.checkCancellation()
         let inputs=[bytes(a)]+features+[Data(count:4096)]
         guard let result=try color?.predict(inputs,width:w,height:h).first,result.count==n*12 else {throw Issue("上色输出异常")}
+        if let trace {
+            try trace.features(features,fast:fast,w:w,h:h)
+            try trace.data(result,"03-rgb-pred-CHW-f32le.bin")
+        }
         try result.withUnsafeBytes { raw in
             let values=raw.bindMemory(to:Float.self)
             for i in 0..<n {
@@ -75,13 +82,58 @@ final class PageAI {
         }
         try Task.checkCancellation()
         let shade=try bitmap(p,w,h)
+        let final=try composite(source,shade:shade,protect:true)
+        if let trace {
+            let old=try composite(source,shade:shade,protect:false)
+            try trace.png(shade,"03-raw")
+            try trace.png(old,"05-legacy")
+            try trace.png(final,"06-final")
+            try trace.compare(source,shade,old,final)
+        }
+        return final
+    }
+
+    // Reduce the luminosity overlay only where the source is bright and
+    // the model actually supplied chroma. Preserve ink and neutral paper.
+    func composite(_ source:UIImage,shade:UIImage,protect:Bool) throws -> UIImage {
         let format=UIGraphicsImageRendererFormat()
         format.scale=1;format.opaque=true;format.preferredRange = .standard
         let rect=CGRect(origin:.zero,size:source.size)
+        let layer=protect ? try highlightLayer(source,shade) : source
         return UIGraphicsImageRenderer(size:source.size,format:format).image { _ in
             shade.draw(in:rect)
-            source.draw(in:rect,blendMode:.luminosity,alpha:0.78)
+            layer.draw(in:rect,blendMode:.luminosity,alpha:protect ? 1 : 0.78)
         }
+    }
+    private func highlightLayer(_ source:UIImage,_ shade:UIImage) throws -> UIImage {
+        let w=Int(source.size.width),h=Int(source.size.height)
+        let sw=Int(shade.size.width),sh=Int(shade.size.height)
+        let rgb=try pixels(shade,sw,sh)
+        var chroma=[UInt8](repeating:0,count:sw*sh)
+        for i in chroma.indices {
+            let k=i*4,r=rgb[k],g=rgb[k+1],b=rgb[k+2]
+            chroma[i]=max(r,g,b)-min(r,g,b)
+        }
+        let small=try bitmap(chroma,sw,sh,true)
+        guard let cg=small.cgImage,
+              let mask=CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:w,space:CGColorSpaceCreateDeviceGray(),bitmapInfo:0),
+              let data=mask.data else {throw Issue("无法生成亮部权重")}
+        mask.interpolationQuality = .high
+        mask.draw(cg,in:CGRect(x:0,y:0,width:w,height:h))
+        let c=data.assumingMemoryBound(to:UInt8.self)
+        defer {withExtendedLifetime(mask){}}
+        var a=try pixels(source,w,h)
+        for i in 0..<(w*h) {
+            let j=i*4
+            let bright=max(0,min(1,(luma(a,j)*255-210)/35))
+            let signal=max(0,min(1,(Float(c[i])-8)/20))
+            let alpha=Int(byte(0.78-0.38*bright*signal))
+            for k in 0..<3 {a[j+k]=UInt8((Int(a[j+k])*alpha+127)/255)}
+            a[j+3]=UInt8(alpha)
+        }
+        guard let provider=CGDataProvider(data:Data(a) as CFData),
+              let layer=CGImage(width:w,height:h,bitsPerComponent:8,bitsPerPixel:32,bytesPerRow:w*4,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGBitmapInfo(rawValue:CGImageAlphaInfo.premultipliedLast.rawValue),provider:provider,decode:nil,shouldInterpolate:false,intent:.defaultIntent) else {throw Issue("无法生成亮度层")}
+        return UIImage(cgImage:layer)
     }
     static func thumbnail(_ url:URL,limit:Int)->UIImage? {
         let opts=[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceCreateThumbnailWithTransform:true,kCGImageSourceThumbnailMaxPixelSize:limit] as CFDictionary

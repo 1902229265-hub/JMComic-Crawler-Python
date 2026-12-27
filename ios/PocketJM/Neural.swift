@@ -115,6 +115,9 @@ actor Painter {
         return UIGraphicsImageRenderer(size:size,format:f).image { _ in body() }
     }
     private let ai = PageAI()
+    func diagnose(_ url:URL,page:Int,fast:Bool,coreML:Bool) throws -> URL {
+        try ColorTrace.export(ai:ai,url:url,page:page,fast:fast,coreML:coreML)
+    }
     nonisolated static func colorCoverage(_ image:UIImage) -> Double {
         let mode = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
         guard let img = image.cgImage, let ctx = CGContext(data:nil,width:96,height:96,bitsPerComponent:8,bytesPerRow:384,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:mode), let data = ctx.data else { return 0 }

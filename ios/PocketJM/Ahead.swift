@@ -13,7 +13,7 @@ struct PageJob:Hashable {
     let fast:Bool
     var coreML=false
     var provider:String { paint ? (coreML ? "CoreML-EP" : "CPU") : "SR" }
-    var key:String { "\(id)-\(index)-\(scale)-\(paint)-\(fast)-2950-light160-sam512-sr160-\(provider)" }
+    var key:String { "\(id)-\(index)-\(scale)-\(paint)-\(fast)-2950-light160-sam512-sr160-\(provider)\(paint ? "-blend171" : "")" }
     var label:String { "p=\(index+1) key=\(SHA256.hash(data:Data(key.utf8)).prefix(6).map{String(format:"%02x",$0)}.joined()) fast=\(fast) paint=\(paint) scale=\(scale) colorProvider=\(provider)" }
     func at(_ i:Int)->Self { Self(id:id,index:i,scale:scale,paint:paint,fast:fast,coreML:coreML) }
 }

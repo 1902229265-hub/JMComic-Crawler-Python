@@ -140,6 +140,8 @@ enum LocalEngine {
                         let guided=try await Painter.shared.apply(input,scale:1,color:true,fast:false)
                         guard guided.size == input.size, Painter.colorCoverage(guided)>0.01 else {throw Issue("SAM color test failed")}
                         status+=" SAM512 + fast384"
+                        try await ColorTrace.smoke(testBook.page(0))
+                        status+=" color-zip+highlight"
                         for model in [Weights.lite, .scale, .paint] {
                             guard model.ready else {throw Issue("Missing model")}
                             let factor = model == .paint ? 1 : 2

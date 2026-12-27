@@ -233,7 +233,7 @@ struct Reader: View {
         .onReceive(NotificationCenter.default.publisher(for:.NSProcessInfoPowerStateDidChange)) { _ in schedule(job) }
         .onDisappear { schedule(nil) }
         .preferredColorScheme(night ? .dark : nil).statusBarHidden(clean)
-        .sheet(isPresented:$tools) { ReadingTools(queue:info.queue,scale:$scale,paint:$paint,night:$night,fast:$fast).presentationDetents([.fraction(0.80),.large]).presentationDragIndicator(.visible) }
+        .sheet(isPresented:$tools) { ReadingTools(queue:info.queue,pageURL:book.page(current),pageNumber:current+1,scale:$scale,paint:$paint,night:$night,fast:$fast).presentationDetents([.fraction(0.80),.large]).presentationDragIndicator(.visible) }
         .sheet(isPresented:$translating) { if #available(iOS 18.0,*) { PageTranslation(url:book.page(current)) } }
     }
 }
