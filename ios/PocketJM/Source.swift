@@ -126,14 +126,9 @@ enum LocalEngine {
                         status+=" ahead \(limit)"
                         await Ahead.shared.save(input,"smoke")
                         guard let stored = await Ahead.shared.cached("smoke"), stored.size == input.size else {throw Issue("cache error")}
-                        let coverURL=docs.appendingPathComponent("test-cover.jpg")
-                        let sampleCover = UIGraphicsImageRenderer(size:input.size).image { ctx in
-                            UIColor.orange.setFill()
-                            ctx.fill(CGRect(origin:.zero,size:input.size))
-                        }
-                        try sampleCover.jpegData(compressionQuality:0.95)?.write(to:coverURL)
-                        let guided=try await Painter.shared.apply(input,scale:2,color:true,cover:coverURL)
-                        guard guided.size.width==320 else {throw Issue("cover test failed")}
+                        let guided=try await Painter.shared.apply(input,scale:1,color:true,fast:false)
+                        guard guided.size == input.size, Painter.colorCoverage(guided)>0.01 else {throw Issue("SAM color test failed")}
+                        status+=" SAM512 + fast384"
                         for model in [Weights.lite, .scale, .paint] {
                             guard model.ready else {throw Issue("Missing model")}
                             let factor = model == .paint ? 1 : 2

@@ -6,26 +6,26 @@ enum Weights: String, CaseIterable {
         if self == .lite { return URL(string:"https://huggingface.co/skillsafe-ai/realesr-animevideov3/resolve/main/model.onnx")! }
         return URL(string:"https://huggingface.co/" + (self == .scale ?
             "deepghs/imgutils-models/resolve/main/real_esrgan/RealESRGAN_x4plus_anime_6B.onnx" :
-            "PianoNic/ColorUNet-Manga-61M/resolve/effe966e86dcdb563dbdb9bf071a8991d5ccd26e/onnx/colorizer-ref-fp16.onnx"))!
+            "sharky172/manga-light-colorizer"))!
     }
     var digest: String {
         if self == .lite { return "78baa685a1a92cac6e14ab2af2a8ad0ef56fa48629563b1414e3a7acc54d86e2" }
         return self == .scale ? "2648cab4c4343541c1aa291c6754e9e8edbe7a813fffc2a677423dd12cb6b7f7" :
-        "c8014245e7554be78849da3013dbf6c1d4603bce2acc4b873e061a46bb91f44e"
+        "b92296b7d83861916e7c86f628a51f546d31cc9e8eccbab686b1369506c57aea"
     }
-    var title: String { self == .scale ? "精细超分 · 17.9 MB" : "上色 · 122.35 MB" }
+    var title: String { self == .scale ? "精细超分 · 17.9 MB" : "上色 · 77.34 MB" }
     var resource:URL { Bundle.main.bundleURL.appendingPathComponent(rawValue+".onnx") }
     var bundled:Bool { self == .lite || FileManager.default.fileExists(atPath:resource.path) }
     var file: URL {
         if self == .lite { return Bundle.main.bundleURL.appendingPathComponent("PocketLite.onnx") }
         if bundled {return resource}
-        let localName = self == .paint ? "paint-ref150" : rawValue
+        let localName = self == .paint ? "paint-light160" : rawValue
         return FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
             .appendingPathComponent("Models").appendingPathComponent(localName+".onnx")
     }
     var ready: Bool { FileManager.default.fileExists(atPath:file.path) }
     func install(_ src: URL) throws {
-        guard !bundled else { throw Issue("内置模型无需安装") }
+        guard self != .paint && !bundled else { throw Issue("内置模型无需安装") }
         let size = try src.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
         guard size > 0, size <= (self == .scale ? 100000000 : 150000000) else { throw Issue("文件大小异常") }
         let data = try Data(contentsOf:src,options:.mappedIfSafe)
@@ -127,7 +127,7 @@ actor Painter {
         let side = max(size.width,size.height)
         var image = source
         if color {
-            report("分析颜色与首图",0.1)
+            report(fast ? "快速上色" : "精细上色 · SAM 识别",0.1)
             image=try ai.paint(source,cover:cover,fast:fast)
             if Self.colorCoverage(image)<0.001 {throw Issue("本页颜色不明显，请试试精细模式")}
         }

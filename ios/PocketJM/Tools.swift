@@ -99,7 +99,7 @@ struct ReadingTools: View {
     private var panel:some View {
         VStack(alignment:.leading,spacing:15) {
             HStack {
-                Label("AI 超分",systemImage:"sparkles").font(.headline)
+                Label("超分与上色",systemImage:"sparkles").font(.headline)
                 Spacer()
                 Text(fast ? "内置 · 免下载" : "精细 · 较慢").font(.caption.bold()).foregroundStyle(.secondary)
             }
@@ -115,12 +115,10 @@ struct ReadingTools: View {
             if installed.contains(.paint) {
                 Toggle("AI 自动上色",isOn:$paint)
             } else {
-                Button { load(.paint) } label: {
-                    Label("获取上色模型 · 66.1 MB",systemImage:"arrow.down.circle").frame(maxWidth:.infinity,minHeight:34)
-                }.disabled(busy != nil)
+                Text("缺少内置上色模型，请重新安装完整版")
             }
             Toggle("夜间阅读",isOn:$night)
-            Text("快速 2× 使用 ArtCNN。上色参考彩色首图。预处理后 5 页，发热时减至 2 页，低电量模式 1 页。按住页面查看原图。").font(.caption).foregroundStyle(.secondary)
+            Text("快速 2× 使用 ArtCNN。快速上色 384px，精细上色 512px + SAM。预处理后 5 页，发热时减至 2 页，低电量模式 1 页。按住页面查看原图。").font(.caption).foregroundStyle(.secondary)
             if busy != nil && bytes > 0 {
                 ProgressView(value:min(1,Double(bytes)/(busy == .paint ? 66122218 : 17900000)))
             }
@@ -149,7 +147,7 @@ struct ReadingTools: View {
                         HStack {
                             VStack(alignment:.leading) {
                                 Text(w.title)
-                                Text(w == .scale ? "Real-ESRGAN Anime 6B" : "ColorUNet · 彩色首图参考").font(.caption).foregroundStyle(.secondary)
+                                Text(w == .scale ? "Real-ESRGAN Anime 6B" : "Manga Light · CC BY-NC-SA 4.0").font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
                             if w.bundled {

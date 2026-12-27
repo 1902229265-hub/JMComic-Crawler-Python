@@ -4,8 +4,7 @@ import ImageIO
 final class PageAI {
     private var art:PJModel?
     private var color:PJModel?
-    private var lastCover:URL?
-    private var reference:[Data] = []
+    private var sam:PJModel?
     private func model(_ name:String) throws -> PJModel {
         try PJModel(path:Bundle.main.bundleURL.appendingPathComponent(name+".onnx").path)
     }
@@ -30,36 +29,41 @@ final class PageAI {
     }
     private func byte(_ x:Float)->UInt8 { UInt8(max(0,min(255,x*255+0.5))) }
     func paint(_ source:UIImage,cover:URL?,fast:Bool) throws -> UIImage {
-        if reference.isEmpty || lastCover != cover {
-            let url=Bundle.main.bundleURL.appendingPathComponent("null-tokens.bin")
-            reference=[try Data(contentsOf:url),bytes([1])]
-            if let path=cover,let first=Self.thumbnail(path,limit:512), Painter.colorCoverage(first)>0.045 {
-                let n=256*256, p=try pixels(first,256,256)
-                var rgb=[Float](repeating:0,count:3*n)
-                for i in 0..<n { for k in 0..<3 { rgb[n*k+i]=Float(p[i*4+k])/255 } }
-                if let v=try? model("ref-encoder-fp16").predict([bytes(rgb)],width:256,height:256), v.count==2 { reference=v }
-            }
-            lastCover=cover
-        }
         try Task.checkCancellation()
+        if fast { sam=nil }
         if color == nil {color=try model("paint")}
-        let side:CGFloat=fast ? 448:640
-        let ratio=side/max(source.size.width,source.size.height)
-        let w=max(128,Int(source.size.width*ratio/32+0.5)*32)
-        let h=max(128,Int(source.size.height*ratio/32+0.5)*32)
+        let ratio=CGFloat(384)/max(source.size.width,source.size.height)
+        let w=fast ? max(128,Int(source.size.width*ratio/32+0.5)*32) : 512
+        let h=fast ? max(128,Int(source.size.height*ratio/32+0.5)*32) : 512
         let n=w*h
         var p=try pixels(source,w,h)
         var a=[Float](repeating:0,count:n)
-        for i in 0..<n {a[i]=luma(p,i*4)}
-        let g=bytes(a)
-        guard let result=try color?.predict([g,g]+reference,width:w,height:h).first,result.count==n*12 else {throw Issue("上色输出异常")}
+        for i in 0..<n {a[i]=2*luma(p,i*4)-1}
+        var features:[Data]
+        if fast {
+            features=[Data(count:256*(h/16)*(w/16)*4),Data(count:256*(h/32)*(w/32)*4)]
+        } else {
+            if sam == nil {sam=try model("sam")}
+            let input=try pixels(source,1024,1024)
+            let plane=1024*1024
+            var rgb=[Float](repeating:0,count:3*plane)
+            for i in 0..<plane {
+                let value=luma(input,4*i)
+                rgb[i]=value; rgb[i+plane]=value; rgb[i+2*plane]=value
+            }
+            guard let maps=try sam?.predict([bytes(rgb)],width:1024,height:1024),maps.count==2 else {throw Issue("精细识别失败，请切换快速模式")}
+            features=maps
+        }
+        try Task.checkCancellation()
+        let inputs=[bytes(a)]+features+[Data(count:4096)]
+        guard let result=try color?.predict(inputs,width:w,height:h).first,result.count==n*12 else {throw Issue("上色输出异常")}
         try result.withUnsafeBytes { raw in
             let values=raw.bindMemory(to:Float.self)
             for i in 0..<n {
                 for k in 0..<3 {
                     let x=values[k*n+i]
                     guard x.isFinite else {throw Issue("颜色数值异常")}
-                    p[i*4+k]=byte(x)
+                    p[i*4+k]=byte((x+1)*0.5)
                 }
             }
         }

@@ -3,7 +3,7 @@ import CryptoKit
 
 actor Ahead {
     static let shared=Ahead()
-    private let folder=FileManager.default.urls(for:.cachesDirectory,in:.userDomainMask)[0].appendingPathComponent("Pages150")
+    private let folder=FileManager.default.urls(for:.cachesDirectory,in:.userDomainMask)[0].appendingPathComponent("Pages160")
     private func file(_ key:String)->URL {
         folder.appendingPathComponent(SHA256.hash(data:Data(key.utf8)).map{String(format:"%02x",$0)}.joined())
     }

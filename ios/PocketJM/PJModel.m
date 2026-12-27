@@ -94,10 +94,11 @@
 - (NSArray<NSData *> *)predict:(NSArray<NSData *> *)buffers width:(NSInteger)w height:(NSInteger)h error:(NSError **)error {
     BOOL ref=buffers.count==1;
     size_t n=ref?1:4, m=ref?2:1;
-    const char *names[]={"gray","small","tokens","brake"}, *outs[]={"rgb","brake"};
-    if (ref) { names[0]="ref"; outs[0]="tokens"; }
-    int64_t dims[][4]={{1,ref?3:1,h,w},{1,1,h,w},{1,64,256},{1}};
-    size_t ranks[]={4,4,3,1}, sizes[]={ref?16384:(size_t)(3*w*h),1};
+    const char *names[]={"L_bw","sam_level0","sam_level1","wd14_embedding"}, *outs[]={"rgb_pred","sam_level1"};
+    if (ref) { names[0]="rgb_input"; outs[0]="sam_level0"; }
+    int64_t fH=ref || h==512 ? 64 : h/16, fW=ref || h==512 ? 64 : w/16;
+    int64_t dims[][4]={{1,ref?3:1,h,w},{1,256,fH,fW},{1,256,fH/2,fW/2},{1,1024}};
+    size_t ranks[]={4,4,4,2}, sizes[]={ref?256*64*64:(size_t)(3*w*h),256*32*32};
     OrtValue *t[4]={0}, *y[2]={0};
     const OrtValue *args[4]={0};
     OrtMemoryInfo *mem=NULL;

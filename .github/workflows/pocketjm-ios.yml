@@ -7,7 +7,38 @@ on:
 permissions:
   contents: read
 jobs:
+  models:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install --only-binary=:all: numpy==2.3.5 onnx==1.20.1
+          mkdir weights
+          cd weights
+          base=https://huggingface.co/sharky172/manga-light-colorizer/resolve/2fb022c4ce55632b7671a1df306f63984928e36a/models
+          curl --retry 3 -fsSL "$base/v6_generator.onnx" -o source.onnx
+          echo "48284fcf0b7a606270702630f559af88eecf95bc6cdec1ff8bce8663d12b4bb6  source.onnx" | sha256sum -c -
+          python ../ios/quantize_light.py source.onnx paint.onnx
+          curl --retry 3 -fsSL "$base/v6_sam_encoder.onnx" -o source.onnx
+          echo "97c4cad5814e1fb12c13d1b23d3969dd9e2fce92d818539fe7db575140333a34  source.onnx" | sha256sum -c -
+          python ../ios/quantize_light.py source.onnx sam.onnx
+          rm source.onnx
+          cp ../ios/PocketJM/AI-Notices.txt .
+          test $(stat -c%s paint.onnx) -lt 51000000
+          test $(stat -c%s sam.onnx) -lt 29000000
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Light-CC-BY-NC-SA
+          path: weights/
+          retention-days: 1
   ipa:
+    needs: models
     runs-on: macos-26-intel
     timeout-minutes: 55
     defaults:
@@ -17,6 +48,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: Light-CC-BY-NC-SA
+          path: ios/Models150
       - name: Test automatic route selection
         run: |
           swiftc -parse-as-library -D ROUTE_TEST PocketJM/Routes.swift -o "$RUNNER_TEMP/routes"
@@ -86,14 +121,10 @@ jobs:
           echo "78baa685a1a92cac6e14ab2af2a8ad0ef56fa48629563b1414e3a7acc54d86e2  PocketLite.onnx" | shasum -a 256 -c -
           mkdir -p Models150
           cd Models150
-          base=https://huggingface.co/PianoNic/ColorUNet-Manga-61M/resolve/effe966e86dcdb563dbdb9bf071a8991d5ccd26e/onnx
           fetch() {
             curl -fsSL --retry 3 --max-time 240 "$1" -o "$2"
             echo "$3  $2" | shasum -a 256 -c -
           }
-          fetch "$base/colorizer-ref-fp16.onnx" paint.onnx c8014245e7554be78849da3013dbf6c1d4603bce2acc4b873e061a46bb91f44e
-          fetch "$base/ref-encoder-fp16.onnx" ref-encoder-fp16.onnx bde42069e084eb6991ddf9dc0e6782dffc9b2c2b8239bb718663a120b5049a18
-          fetch "$base/null-tokens.bin" null-tokens.bin 37523a2703eb1fdf9e2a78c0df34314a39cfb3d0cb737aea8c9075fb6317c402
           fetch https://raw.githubusercontent.com/Artoriuz/ArtCNN/main/ONNX/ArtCNN_C4F16.onnx art.onnx 7a6436299b8c757dbb7084ac39a25c310db1941133e73d1ee3e74c8b3bddc1ca
           fetch https://huggingface.co/deepghs/imgutils-models/resolve/main/real_esrgan/RealESRGAN_x4plus_anime_6B.onnx scale.onnx 2648cab4c4343541c1aa291c6754e9e8edbe7a813fffc2a677423dd12cb6b7f7
           # The ArtCNN opset 19 graph uses only IR 10 features. ORT 1.22 accepts IR <= 10.
@@ -129,7 +160,7 @@ jobs:
           for mode in --full; do
             rm -f "$folder/Documents/smoke.txt"
             xcrun simctl launch --stdout="$RUNNER_TEMP/run.out" --stderr="$RUNNER_TEMP/run.err" "$SIM_ID" "$app" --pocket-smoke "$mode"
-            for i in {1..110}; do
+            for i in {1..180}; do
               test -f "$folder/Documents/smoke.txt" && break
               sleep 2
             done
@@ -150,7 +181,7 @@ jobs:
           test -f Payload/PocketJM.app/Frameworks/Python.framework/Python
           test -d Payload/PocketJM.app/python/lib/python3.13
           test -f Payload/PocketJM.app/PocketLite.onnx
-          for asset in art.onnx paint.onnx ref-encoder-fp16.onnx null-tokens.bin scale.onnx; do
+          for asset in art.onnx paint.onnx sam.onnx scale.onnx; do
             test -s "Payload/PocketJM.app/$asset"
           done
           plutil -lint Payload/PocketJM.app/Info.plist
@@ -160,7 +191,8 @@ jobs:
           shasum -a 256 PocketJM-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: PocketJM-1.5.0-Full
+          name: PocketJM-1.6.0-Full
           path: ios/PocketJM-unsigned.ipa
           if-no-files-found: error
           retention-days: 14
+
