@@ -74,6 +74,7 @@ enum LocalEngine {
             var status = "FAIL"
             do {
                 PJWarm()
+                try BackgroundDownloads.smokeRestore()
                 try? fm.removeItem(at:folder("sample"))
                 let partial = try download("partial")
                 guard partial.missing == [1], partial.pendingCode == "sample",

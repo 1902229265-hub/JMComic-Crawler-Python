@@ -3,6 +3,7 @@ FOUNDATION_EXPORT void PJResetTimer(void);
 FOUNDATION_EXPORT double PJPredictionSeconds(void);
 NS_ASSUME_NONNULL_BEGIN
 FOUNDATION_EXPORT NSString *PJRun(NSString *code, NSString *directory, int mode);
+FOUNDATION_EXPORT NSString *PJDecodeBackground(NSString *raw, NSString *output, NSString *url, int scramble, BOOL decode);
 FOUNDATION_EXPORT void PJWarm(void);
 FOUNDATION_EXPORT int PJStage(void);
 FOUNDATION_EXPORT double PJFirst(void);
