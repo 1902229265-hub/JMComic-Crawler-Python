@@ -240,8 +240,11 @@ enum LocalEngine {
 struct AddOnline: View {
     let initial:String
     @State private var code = ""
+    @ObservedObject private var background = BackgroundDownloads.shared
+    @AppStorage("downloadInBackground") private var backgroundEnabled = true
     @AppStorage("downloadMode") private var mode = 0
     @AppStorage("lastSpeed") private var lastSpeed = ""
+    @AppStorage("lastBackgroundSpeed") private var lastBackgroundSpeed = ""
     @State private var started = 0.0
     @State private var samples: [(time:Double, bytes:Double, pages:Int)] = []
     @State private var details = ""
@@ -287,7 +290,15 @@ struct AddOnline: View {
     }
     func run() {
         guard let id = Routes.validNumber(code) else {status = "请输入 1 至 9 位作品编号";return}
+        guard background.job == nil, !background.busy else { return }
         editing = false
+        // Legacy partials retain the original page mapping/resume directory.
+        // All new background-capable tasks use one persistent system transfer from the start.
+        if backgroundEnabled && initial.isEmpty {
+            status = ""
+            background.start(id)
+            return
+        }
         started = ProcessInfo.processInfo.systemUptime
         samples = [(started,0,0)]
         details = ""
@@ -315,15 +326,23 @@ struct AddOnline: View {
     var body: some View {
         NavigationStack {
             Form {
+                if background.job != nil || background.busy {
+                    BackgroundJobControls(completed: completed)
+                } else {
                 Section {
                     TextField("输入作品编号",text:$code).keyboardType(.numberPad)
                         .focused($editing).font(.title2.monospacedDigit()).disabled(job != nil)
+                    if initial.isEmpty {
+                        Toggle("允许后台下载",isOn:$backgroundEnabled).disabled(job != nil)
+                    }
+                    if !backgroundEnabled || !initial.isEmpty {
                     Picker("下载并发",selection:$mode) {
                         Text("自动（推荐）").tag(0)
                         ForEach([2,4,8,12,16],id:\.self) { value in
                             Text("\(value) 页").tag(value)
                         }
                     }.disabled(job != nil)
+                    }
                     Button { if job != nil { stop() } else { run() } } label: {
                         HStack {
                             if job != nil { ProgressView() }
@@ -337,11 +356,15 @@ struct AddOnline: View {
                         Text(status).font(.callout).textSelection(.enabled)
                     }
                 } footer: {
-                    Text("下载时请保持应用在前台。仅保存你有权下载的作品。")
+                    Text(backgroundEnabled && initial.isEmpty ? "准备章节时请保持前台；提交后可锁屏或切换应用。" : "高速前台模式：保持应用在前台。")
+                    Text("仅保存你有权下载的作品。")
+                }
+                if !background.message.isEmpty { Text(background.message).font(.callout) }
                 }
                 Section {
                     if !lastSpeed.isEmpty { Text(lastSpeed).monospacedDigit() }
-                    Text("16 并发会根据实际图片下载速度选线。自动模式在 2–10 页间调整。")
+                    if !lastBackgroundSpeed.isEmpty { Text("后台："+lastBackgroundSpeed).monospacedDigit() }
+                    Text("高速前台模式支持 16 并发和自动选线；后台传输由 iOS 调度。")
                     Label("本机运行 · jmcomic 2.7.16",systemImage:"iphone")
                     Text("下载完成后可离线阅读，也可在书架菜单导出 PDF。").foregroundStyle(.secondary)
                 }.font(.footnote)

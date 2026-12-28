@@ -33,7 +33,7 @@ struct Book: Identifiable, Codable {
     var folder: URL { Shelf.root.appendingPathComponent(id.uuidString) }
     var key: String { "page." + id.uuidString }
     func page(_ n: Int) -> URL { folder.appendingPathComponent(String(n)) }
-    func validateAndStore(_ data: Data, at index: Int) throws {
+    func validate(_ data: Data, at index: Int) throws {
         guard data.count <= 33554432,
               let source = CGImageSourceCreateWithData(data as CFData,nil),
               let fields = CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [CFString:Any],
@@ -42,7 +42,20 @@ struct Book: Identifiable, Codable {
               w > 0, h > 0, w <= 32000000 / h,
               CGImageSourceCreateThumbnailAtIndex(source,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceThumbnailMaxPixelSize:64] as CFDictionary) != nil
         else { throw Issue("第 \(index+1) 页无法读取或尺寸过大") }
+    }
+    func validateAndStore(_ data: Data, at index: Int) throws {
+        try validate(data, at: index)
         try data.write(to:page(index),options:.atomic)
+    }
+    // The native decoder has already written this temporary image atomically.
+    // Validate it before moving it into the unpublished book instead of copying all bytes again.
+    func validateAndMove(_ source: URL, at index: Int) throws {
+        let data = try Data(contentsOf: source, options: .mappedIfSafe)
+        try validate(data, at: index)
+        let fm = FileManager.default
+        let target = page(index)
+        if fm.fileExists(atPath:target.path) { try fm.removeItem(at:target) }
+        try fm.moveItem(at: source, to: target)
     }
     func imageArchive(cbz: Bool) throws -> URL {
         guard count > 0, pendingCode == nil, missing?.isEmpty != false else {

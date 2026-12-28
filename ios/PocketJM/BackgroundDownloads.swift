@@ -2,6 +2,10 @@ import SwiftUI
 import UIKit
 import Foundation
 
+extension Notification.Name {
+    static let pocketDownloadCommitted = Notification.Name("app.pocketjm.download.committed")
+}
+
 // One persistent background job. Network transfers run in the system process;
 // image restoration and bookshelf publication happen in the foreground.
 struct BackgroundPage: Codable, Sendable {
@@ -26,6 +30,10 @@ struct BackgroundJob: Codable, Sendable {
     var attempts: [Int: Int] = [:]
     var failures: [Int: String] = [:]
     var paused = false
+    var startedAt: Date? = nil
+    var plannedAt: Date? = nil
+    var firstPageAt: Date? = nil
+    var transferFinishedAt: Date? = nil
 }
 private struct RestoreFailure: LocalizedError {
     let index: Int
@@ -44,11 +52,14 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     @Published private(set) var busy = false
     @Published private(set) var active = 0
     @Published private(set) var message = ""
+    @Published private(set) var performance = ""
+    private var storedBytes: Int64 = 0
     private var taskIDs: [Int: Int] = [:]
     private var retryable = Set<Int>()
     private var completion: (() -> Void)?
     private var connected = false
     private var storageFailed = false
+    private var automaticSaveAttempted: UUID?
 
     private nonisolated static let root = Shelf.root.deletingLastPathComponent().appendingPathComponent("BackgroundPages", isDirectory: true)
     private var manifest: URL { Self.root.appendingPathComponent("job.json") }
@@ -90,6 +101,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                     }
                 }
                 guard saved.sizes.values.reduce(0,+) <= Self.maxTotal else { throw Issue("后台任务超过 1 GB") }
+                storedBytes = saved.sizes.values.reduce(0,+)
                 job = saved
             }
         } catch {
@@ -142,8 +154,19 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                     _ = self.persist()
                 }
                 self.busy = false
+                self.activate()
             }
         }
+    }
+
+    // Background URLSession transfers can finish while the UI is suspended.
+    // Only restore/commit while active, and do not repeatedly auto-retry a corrupt page.
+    func activate() {
+        guard UIApplication.shared.applicationState == .active, !busy, active == 0,
+              !storageFailed, let job, job.sizes.count == job.pages.count,
+              automaticSaveAttempted != job.id else { return }
+        automaticSaveAttempted = job.id
+        save { _ in }
     }
 
     func finishEvents(_ callback: @escaping () -> Void) {
@@ -169,6 +192,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         guard !busy, !storageFailed, job == nil, Routes.validNumber(code) == code else { return }
         busy = true
         message = "准备全部章节，请先保持前台…"
+        let startedAt = Date()
         let id = UUID()
         let folder = Self.folder(id)
         Task {
@@ -183,7 +207,10 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 guard let pages = plan.pages, Self.valid(pages) else { throw Issue("后台图片计划无效") }
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
                     attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
-                job = BackgroundJob(id: id, code: code, title: plan.title ?? "JM " + code, pages: pages)
+                job = BackgroundJob(id: id, code: code, title: plan.title ?? "JM " + code, pages: pages, startedAt: startedAt, plannedAt: Date())
+                storedBytes = 0
+                performance = ""
+                automaticSaveAttempted = nil
                 guard persist() else { return }
                 message = "已提交给系统，可切后台或锁屏。"
                 scheduleMissing(reset: false)
@@ -212,6 +239,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                       }) else { throw Issue("作品页序或还原参数已变化，已保留原任务，不能安全续传") }
                 job?.pages = pages
                 job?.paused = false
+                automaticSaveAttempted = nil
                 message = "正在续传未完成的页面…"
                 scheduleMissing(reset: true)
             } catch { message = error.localizedDescription }
@@ -253,6 +281,8 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         do {
             try FileManager.default.removeItem(at: manifest)
             self.job = nil
+            storedBytes = 0
+            performance = ""
             try? FileManager.default.removeItem(at: Self.folder(job.id))
             if !Shelf.all().contains(where: { $0.id == job.id }) {
                 try? FileManager.default.removeItem(at: Shelf.root.appendingPathComponent(job.id.uuidString))
@@ -274,9 +304,11 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                     totalBytesExpectedToWrite: Int64) {
         guard let index = index(downloadTask), job?.sizes[index] == nil else { return }
         if totalBytesWritten > Self.maxPage || totalBytesExpectedToWrite > Self.maxPage {
-            job?.failures[index] = "单页超过 32 MB"
-            _ = persist()
-            downloadTask.cancel()
+            if job?.failures[index] != "单页超过 32 MB" {
+                job?.failures[index] = "单页超过 32 MB"
+                _ = persist()
+                downloadTask.cancel()
+            }
         }
     }
 
@@ -298,7 +330,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         do {
             let size = Int64(try location.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
             guard size > 0, size <= Self.maxPage else { throw Issue("单页大小无效") }
-            guard job.sizes.values.reduce(0,+) + size <= Self.maxTotal else {
+            guard storedBytes <= Self.maxTotal - size else {
                 pause()
                 throw Issue("超过 1 GB，已暂停")
             }
@@ -310,7 +342,16 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
             try FileManager.default.moveItem(at: location, to: destination)
             try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: destination.path)
             self.job?.sizes[index] = size
+            storedBytes += size
             self.job?.failures.removeValue(forKey: index)
+            let now = Date()
+            if self.job?.firstPageAt == nil { self.job?.firstPageAt = now }
+            if self.job?.sizes.count == job.pages.count { self.job?.transferFinishedAt = now }
+            if let started = job.startedAt {
+                let seconds = max(0.01,now.timeIntervalSince(started))
+                performance = String(format: "%.2f MB/s · %.2f 页/秒 · %.1f 秒", Double(storedBytes)/seconds/1_000_000,
+                                     Double(self.job?.sizes.count ?? 0)/seconds,seconds)
+            }
         } catch { self.job?.failures[index] = error.localizedDescription }
         _ = persist()
     }
@@ -322,6 +363,8 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         taskIDs.removeValue(forKey: index)
         active = taskIDs.count
         let candidate = retryable.remove(index) != nil
+        // A successful transfer has already atomically persisted its size.
+        // Only failed completions need to change the on-disk manifest.
         if job.sizes[index] == nil {
             let errorCode = (error as NSError?)?.code
             let transient = [NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet,
@@ -331,12 +374,14 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 self.job?.attempts[index, default: 0] += 1
                 self.job?.failures.removeValue(forKey: index)
                 if persist() { enqueue(index, delayed: true) }
+            } else {
+                _ = persist()
             }
         }
-        _ = persist()
         if active == 0 {
             if self.job?.sizes.count == job.pages.count {
-                message = "图片传输完成，回到应用后可还原并保存到书架。"
+                message = "图片传输完成，回到应用后自动还原并保存到书架。"
+                activate()
             } else if !job.paused { message = "还有未完成页面，可点击续传。" }
         }
     }
@@ -348,11 +393,24 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         Task {
             defer { busy = false }
             do {
+                let restoreStarted = ProcessInfo.processInfo.systemUptime
                 let book = try await Task.detached(priority: .userInitiated) { try Self.restore(job) }.value
+                let restoreSeconds = ProcessInfo.processInfo.systemUptime - restoreStarted
+                if let started = job.startedAt {
+                    let total = max(0.01,Date().timeIntervalSince(started))
+                    let planned = job.plannedAt ?? started
+                    let network = job.transferFinishedAt?.timeIntervalSince(planned) ?? 0
+                    let first = job.firstPageAt?.timeIntervalSince(started) ?? 0
+                    performance = String(format: "%d 页 · 总 %.1f 秒 · 准备 %.1f 秒 · 首张 %.1f 秒 · 传输 %.1f 秒 · 还原 %.1f 秒 · %.2f 页/秒",
+                                         book.count,total,planned.timeIntervalSince(started),first,network,restoreSeconds,Double(book.count)/total)
+                    UserDefaults.standard.set(performance, forKey: "lastBackgroundSpeed")
+                }
                 // Publish before cleanup; if interrupted, restore() recognizes the committed book ID.
                 completed(book)
+                NotificationCenter.default.post(name: .pocketDownloadCommitted, object: nil)
                 try FileManager.default.removeItem(at: manifest)
                 self.job = nil
+                storedBytes = 0
                 try? FileManager.default.removeItem(at: Self.folder(job.id))
                 message = "已保存到书架"
             } catch let failure as RestoreFailure {
@@ -360,7 +418,8 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 if failure.message == "图片还原失败" {
                     do {
                         try FileManager.default.removeItem(at: Self.raw(job.id, failure.index))
-                        self.job?.sizes.removeValue(forKey: failure.index)
+                        storedBytes -= self.job?.sizes.removeValue(forKey: failure.index) ?? 0
+                        self.job?.transferFinishedAt = nil
                         self.job?.failures[failure.index] = failure.message
                         _ = persist()
                     } catch { message = error.localizedDescription; return }
@@ -383,10 +442,10 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 defer { try? fm.removeItem(at: output) }
                 let reason = PJDecodeBackground(raw(job.id,index).path, output.path, page.url, page.scramble, page.decode)
                 guard reason.isEmpty else { throw RestoreFailure(index: index, message: reason) }
-                let data = try Data(contentsOf: output, options: .mappedIfSafe)
-                restoredBytes += Int64(data.count)
-                guard restoredBytes <= Self.maxTotal else { throw Issue("还原后超过 1 GB") }
-                try book.validateAndStore(data, at: index)
+                let size = Int64(try output.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+                guard size > 0, size <= Self.maxPage, restoredBytes <= Self.maxTotal - size else { throw Issue("还原后文件大小超限") }
+                try book.validateAndMove(output, at: index)
+                restoredBytes += size
             }
             book.count += 1
         }
@@ -487,57 +546,39 @@ final class BackgroundAppDelegate: NSObject, UIApplicationDelegate {
     }
 }
 
-struct BackgroundDownloadView: View {
+struct BackgroundJobControls: View {
     @ObservedObject var manager = BackgroundDownloads.shared
-    @State private var code = ""
     @State private var confirmDiscard = false
-    @Environment(\.dismiss) private var dismiss
     let completed: (Book) -> Void
-
     var body: some View {
-        NavigationStack {
-            Form {
-                if let job = manager.job {
-                    Section {
-                        Text(job.title).font(.headline)
-                        ProgressView(value: Double(job.sizes.count), total: Double(job.pages.count))
-                        Text("已接收 \(job.sizes.count) / \(job.pages.count) 页 · \(manager.active) 个系统任务")
-                        if !job.failures.isEmpty {
-                            Text("未完成 \(job.failures.count) 页 · \(job.failures.sorted(by: {$0.key < $1.key}).first?.value ?? "")")
-                                .foregroundStyle(.secondary)
-                        }
-                        if manager.active > 0 {
-                            Button("暂停并保留进度") { manager.pause() }.disabled(job.paused)
-                        } else if job.sizes.count == job.pages.count {
-                            Button("还原并保存到书架") { manager.save { book in completed(book); dismiss() } }
-                                .disabled(manager.busy)
-                        } else {
-                            Button("续传 / 重试失败页面") { manager.resume() }.disabled(manager.busy)
-                        }
-                        if manager.active == 0 {
-                            Button("删除后台任务", role: .destructive) { confirmDiscard = true }.disabled(manager.busy)
-                        }
-                    }
+        Section {
+            if let job = manager.job {
+                Text(job.title).font(.headline)
+                ProgressView(value: Double(job.sizes.count), total: Double(job.pages.count))
+                Text("已接收 \(job.sizes.count) / \(job.pages.count) 页 · \(manager.active) 个系统任务")
+                if !manager.performance.isEmpty { Text(manager.performance).font(.footnote.monospacedDigit()) }
+                if !job.failures.isEmpty {
+                    Text("未完成 \(job.failures.count) 页 · \(job.failures.sorted(by: {$0.key < $1.key}).first?.value ?? "")")
+                        .foregroundStyle(.secondary)
+                }
+                if manager.active > 0 {
+                    Button("暂停并保留进度") { manager.pause() }.disabled(job.paused)
+                } else if job.sizes.count == job.pages.count {
+                    Button("还原并保存到书架") { manager.save(completed: completed) }.disabled(manager.busy)
                 } else {
-                    Section {
-                        TextField("作品编号", text: $code).keyboardType(.numberPad)
-                        Button("开始后台下载") { manager.start(code) }
-                            .disabled(manager.busy || Routes.validNumber(code) == nil)
-                    }
+                    Button("续传 / 重试失败页面") { manager.resume() }.disabled(manager.busy)
                 }
-                if !manager.message.isEmpty { Text(manager.message).font(.callout) }
-                Section {
-                    Text("准备章节时请保持前台。任务提交后可锁屏或切换应用，传输速度由 iOS 调度。强制退出会停止后台传输，重新打开可按页续传。完成后回到此处还原图片并保存书架。仅保存有权下载的内容。")
-                        .font(.footnote).foregroundStyle(.secondary)
+                if manager.active == 0 {
+                    Button("删除下载任务", role: .destructive) { confirmDiscard = true }.disabled(manager.busy)
                 }
             }
-            .navigationTitle("后台下载")
-            .toolbar { Button("关闭") { dismiss() }.disabled(manager.busy) }
-            .interactiveDismissDisabled(manager.busy)
-            .confirmationDialog("删除此后台任务及未入库图片？", isPresented: $confirmDiscard, titleVisibility: .visible) {
-                Button("删除任务", role: .destructive) { manager.discard() }
-                Button("取消", role: .cancel) {}
-            }
+            if !manager.message.isEmpty { Text(manager.message).font(.callout).textSelection(.enabled) }
+        } footer: {
+            Text("任务提交后可锁屏或切换应用。回到前台后自动还原并保存；系统强制退出后可恢复未完成页。")
+        }
+        .confirmationDialog("删除此下载任务及未入库图片？", isPresented: $confirmDiscard, titleVisibility: .visible) {
+            Button("删除任务", role: .destructive) { manager.discard() }
+            Button("取消", role: .cancel) {}
         }
     }
 }

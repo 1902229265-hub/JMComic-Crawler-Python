@@ -30,7 +30,7 @@ struct Share: UIViewControllerRepresentable {
 }
 struct Home: View {
     @ObservedObject private var background = BackgroundDownloads.shared
-    @State private var backgroundSheet = false
+    @Environment(\.scenePhase) private var scenePhase
     @State private var catalog = false
     @State private var books = Shelf.all()
     @State private var opened: Book?
@@ -87,13 +87,12 @@ struct Home: View {
                         Label("Pocket JM",systemImage:"books.vertical.fill").font(.title2.bold()).foregroundStyle(.white)
                         HStack {
                             Button("导入漫画") { importing = true }.buttonStyle(.borderedProminent).tint(.orange).foregroundColor(.black)
-                            Button("编号下载") { resumeCode = ""; online = true }.buttonStyle(.bordered).tint(.white).disabled(background.job != nil || background.busy)
+                            Button {
+                                resumeCode = ""; online = true
+                            } label: {
+                                Text(background.job == nil ? "编号下载" : "下载 · \(background.job?.sizes.count ?? 0)/\(background.job?.pages.count ?? 0)")
+                            }.buttonStyle(.bordered).tint(.white)
                         }
-                        Button {
-                            backgroundSheet = true
-                        } label: {
-                            Label(background.job == nil ? "后台下载" : "后台下载 · \(background.job?.sizes.count ?? 0)/\(background.job?.pages.count ?? 0)", systemImage: "arrow.down.circle")
-                        }.buttonStyle(.bordered).tint(.white)
                         Button {
                             catalog = true
                         } label: {
@@ -122,7 +121,11 @@ struct Home: View {
             }
         }
         .fullScreenCover(item:$opened,onDismiss:{ revision += 1 }) { Reader(book:$0) }
-        .sheet(isPresented:$backgroundSheet) { BackgroundDownloadView { _ in books = Shelf.all() } }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { background.activate(); books = Shelf.all() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketDownloadCommitted)) { _ in books = Shelf.all() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in background.activate() }
         .sheet(isPresented:$catalog) { CatalogSearchView() }
         .sheet(isPresented:$online) { AddOnline(initial:resumeCode) { _ in books = Shelf.all() } }
         .sheet(item:$file) { item in
