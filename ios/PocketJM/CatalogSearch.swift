@@ -201,10 +201,14 @@ struct CatalogSearchView: View {
     @StateObject private var model = CatalogSearchModel()
     @Environment(\.dismiss) private var dismiss
     @State private var detail: CatalogItem?
+    @State private var authorizedCatalog = false
     @FocusState private var focused: Bool
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    Button("授权漫画源 / 链接导入") { authorizedCatalog = true }
+                } footer: { Text("连接有权访问的 OPDS 目录，或导入获授权的漫画压缩包。") }
                 Section {
                     TextField("漫画名称",text:$model.keyword)
                         .focused($focused).submitLabel(.search)
@@ -221,7 +225,7 @@ struct CatalogSearchView: View {
                         Button("停止搜索",role:.cancel) { model.cancel() }.frame(maxWidth:.infinity)
                     }
                 } footer: {
-                    Text("搜索词仅发给选中的公开目录。不登录、不保存搜索历史。此处只显示作品资料，不提供章节阅读或下载。数据来源：MangaDex、AniList。")
+                    Text("搜索词仅发给选中的公开目录。不登录、不保存搜索历史。MangaDex、AniList 只显示作品资料；授权目录的下载使用上方入口。")
                 }
                 ForEach(CatalogSource.allCases.filter { model.submitted.contains($0) }) { source in
                     Section(source.name) {
@@ -248,6 +252,7 @@ struct CatalogSearchView: View {
             }.navigationTitle("多源搜索")
             .toolbar { Button("关闭") { model.cancel(); dismiss() } }
             .sheet(item:$detail) { CatalogDetailView(item:$0) }
+            .sheet(isPresented:$authorizedCatalog) { AuthorizedCatalogView() }
             .onDisappear { model.cancel() }
         }
     }

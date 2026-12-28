@@ -2,6 +2,8 @@ import SwiftUI
 import Translation
 import Vision
 import UniformTypeIdentifiers
+import ImageIO
+import CryptoKit
 
 private final class ModelDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     let update:@Sendable (Int64)->Void
@@ -215,66 +217,184 @@ struct ReadingTools: View {
 
 @available(iOS 18.0,*)
 struct PageTranslation: View {
-    let url:URL
+    private struct TextRegion: Codable, Sendable {
+        let original: String
+        let x: Double
+        let y: Double
+        let width: Double
+        let height: Double
+        var translated: String = ""
+    }
+    let url: URL
     @Environment(\.dismiss) var dismiss
     @AppStorage("readerSource") var lang = "ja"
-    @State private var lines:[String] = []
-    @State private var translated:[String] = []
+    @State private var regions: [TextRegion] = []
     @State private var status = ""
-    @State private var config:TranslationSession.Configuration?
+    @State private var config: TranslationSession.Configuration?
     @State private var retry = 0
-    static func recognize(_ url:URL,_ lang:String) throws -> [String] {
+    @State private var overlay = true
+    @State private var selected: Int?
+    @State private var image: UIImage?
+    @State private var cacheURL: URL?
+    @State private var generation = UUID()
+
+    private static func recognize(_ url: URL, _ lang: String) throws -> [TextRegion] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.recognitionLanguages = [lang == "ja" ? "ja-JP" : lang == "ko" ? "ko-KR" : "en-US"]
-        try VNImageRequestHandler(url:url,options:[:]).perform([request])
-        return (request.results ?? []).compactMap{$0.topCandidates(1).first?.string}.filter{!$0.isEmpty}
+        let source = CGImageSourceCreateWithURL(url as CFURL,nil)
+        let props = source.flatMap { CGImageSourceCopyPropertiesAtIndex($0,0,nil) as? [CFString:Any] }
+        let orientation = CGImagePropertyOrientation(rawValue: (props?[kCGImagePropertyOrientation] as? UInt32) ?? 1) ?? .up
+        try VNImageRequestHandler(url:url,orientation:orientation,options:[:]).perform([request])
+        return (request.results ?? []).prefix(200).compactMap { observation in
+            guard let line = observation.topCandidates(1).first?.string, !line.isEmpty else { return nil }
+            let box = observation.boundingBox.intersection(CGRect(x:0,y:0,width:1,height:1))
+            guard !box.isNull, box.width > 0, box.height > 0 else { return nil }
+            // Vision coordinates originate at the bottom left; SwiftUI at the top left.
+            return TextRegion(original: String(line.prefix(4000)), x: box.minX, y: 1-box.maxY,
+                              width: box.width, height: box.height)
+        }
+    }
+    private static func preview(_ url:URL) -> UIImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL,nil),
+              let cg = CGImageSourceCreateThumbnailAtIndex(source,0,[
+                  kCGImageSourceCreateThumbnailFromImageAlways:true,
+                  kCGImageSourceCreateThumbnailWithTransform:true,
+                  kCGImageSourceThumbnailMaxPixelSize:2000
+              ] as CFDictionary) else { return nil }
+        return UIImage(cgImage:cg)
+    }
+    private static func cache(_ url:URL, _ lang:String) throws -> URL {
+        let fm = FileManager.default
+        let root = fm.urls(for:.cachesDirectory,in:.userDomainMask)[0].appendingPathComponent("PageTranslationsV1")
+        try fm.createDirectory(at:root,withIntermediateDirectories:true)
+        let data = try Data(contentsOf:url,options:.mappedIfSafe)
+        let digest = SHA256.hash(data:data).map{String(format:"%02x",$0)}.joined()
+        return root.appendingPathComponent(digest+"-"+lang+"-zh-Hans.json")
+    }
+    private static func writeCache(_ rows:[TextRegion], to url:URL) {
+        // Bounded, disposable local cache. Never place translated text in exported comics.
+        guard let data = try? JSONEncoder().encode(rows), data.count <= 256*1024 else { return }
+        try? data.write(to:url, options:.atomic)
+        let fm = FileManager.default
+        let root = url.deletingLastPathComponent()
+        if let items = try? fm.contentsOfDirectory(at:root,includingPropertiesForKeys:[.contentModificationDateKey]) {
+            let sorted = items.sorted {
+                let left = (try? $0.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let right = (try? $1.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return left > right
+            }
+            for old in sorted.dropFirst(80) { try? fm.removeItem(at:old) }
+        }
+    }
+    @ViewBuilder private func translatedPage(_ image:UIImage) -> some View {
+        GeometryReader { geometry in
+            let w = geometry.size.width
+            let h = geometry.size.height
+            ZStack(alignment:.topLeading) {
+                Image(uiImage:image).resizable().scaledToFit().frame(width:w,height:h)
+                ForEach(regions.indices,id:\.self) { index in
+                    let region = regions[index]
+                    if !region.translated.isEmpty {
+                        Button {
+                            selected = index
+                        } label: {
+                            Text(region.translated)
+                                .font(.system(size: min(17,max(9,h*region.height*0.7))))
+                                .foregroundStyle(Color.black)
+                                .lineLimit(3)
+                                .minimumScaleFactor(0.65)
+                                .padding(3)
+                                .frame(width:min(w,max(42,w*region.width)),height:min(h,max(25,h*region.height)))
+                                .background(Color.white.opacity(0.92),in:RoundedRectangle(cornerRadius:3))
+                        }.buttonStyle(.plain)
+                            .position(x:min(w-21,max(21,w*(region.x+region.width/2))),
+                                      y:min(h-12,max(12,h*(region.y+region.height/2))))
+                            .accessibilityLabel(region.translated)
+                    }
+                }
+            }.clipped()
+        }.aspectRatio(image.size.width/max(1,image.size.height),contentMode:.fit)
     }
     var body:some View {
         NavigationStack {
-            List {
-                Picker("原文",selection:$lang) {
-                    Text("日语").tag("ja")
-                    Text("英语").tag("en")
-                    Text("韩语").tag("ko")
-                }.pickerStyle(.segmented)
-                if !status.isEmpty { Text(status).font(.footnote).foregroundStyle(.secondary) }
-                ForEach(lines.indices,id:\.self) { i in
-                    VStack(alignment:.leading,spacing:6) {
-                        Text(lines[i]).font(.callout).foregroundStyle(.secondary)
-                        if translated.indices.contains(i) { Text(translated[i]) }
-                    }.textSelection(.enabled)
-                }
-                Button("重新识别"){retry += 1}
-            }.navigationTitle("当前页 · 简中对照").navigationBarTitleDisplayMode(.inline)
+            ScrollView {
+                VStack(alignment:.leading,spacing:12) {
+                    Picker("原文",selection:$lang) {
+                        Text("日语").tag("ja")
+                        Text("英语").tag("en")
+                        Text("韩语").tag("ko")
+                    }.pickerStyle(.segmented)
+                    Picker("显示方式",selection:$overlay) {
+                        Text("原图译文覆盖").tag(true)
+                        Text("文字对照").tag(false)
+                    }.pickerStyle(.segmented)
+                    if !status.isEmpty { Text(status).font(.footnote).foregroundStyle(.secondary) }
+                    if overlay, let image {
+                        translatedPage(image)
+                        if let selected, regions.indices.contains(selected) {
+                            VStack(alignment:.leading,spacing:6) {
+                                Text(regions[selected].original).foregroundStyle(.secondary)
+                                Text(regions[selected].translated)
+                            }.textSelection(.enabled)
+                        }
+                        Text("触碰译文查看完整内容；可切换文字对照。不会修改原图。").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        ForEach(regions.indices,id:\.self) { i in
+                            VStack(alignment:.leading,spacing:6) {
+                                Text(regions[i].original).font(.callout).foregroundStyle(.secondary)
+                                if !regions[i].translated.isEmpty { Text(regions[i].translated) }
+                                Divider()
+                            }.textSelection(.enabled)
+                        }
+                    }
+                    Button("重新识别"){retry += 1}
+                }.padding()
+            }.navigationTitle("当前页 · 简中翻译").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("完成"){dismiss()} }
             .task(id:lang+String(retry)) {
-                config = nil; lines = []; translated = []; status = "正在识别文字…"
+                let token = UUID()
+                generation = token
+                config = nil; regions = []; selected = nil; status = "正在识别文字…"
                 let language = lang, path = url
+                let bypass = retry > 0
                 do {
-                    let result = try await Task.detached { try Self.recognize(path,language) }.value
+                    let result = try await Task.detached {
+                        let localCache = try? Self.cache(path,language)
+                        let preview = Self.preview(path)
+                        if !bypass, let localCache, let data = try? Data(contentsOf:localCache),
+                           let rows = try? JSONDecoder().decode([TextRegion].self,from:data), !rows.isEmpty {
+                            return (rows,preview,localCache,true)
+                        }
+                        return (try Self.recognize(path,language),preview,localCache,false)
+                    }.value
                     try Task.checkCancellation()
-                    lines = result
-                    guard !result.isEmpty else { status = "没有识别到文字，试试切换原文语言。"; return }
-                    status = "正在翻译 \(result.count) 行…"
+                    guard generation == token else { return }
+                    regions = result.0; image = result.1; cacheURL = result.2
+                    if result.3 { status = "已读取本地译文缓存。"; return }
+                    guard !regions.isEmpty else { status = "没有识别到文字，试试切换原文语言。"; return }
+                    status = "正在翻译 \(regions.count) 个文字区域…"
                     config = .init(source:Locale.Language(identifier:language),target:Locale.Language(identifier:"zh-Hans"))
-                } catch { if !Task.isCancelled {status = error.localizedDescription} }
+                } catch { if !Task.isCancelled && generation == token { status = error.localizedDescription } }
             }
             .translationTask(config) { session in
-                let source = lines, language = lang, generation = retry
+                let source = regions, token = generation
                 guard !source.isEmpty else {return}
                 do {
-                    let inputs = source.enumerated().map { TranslationSession.Request(sourceText:$0.element,clientIdentifier:String($0.offset)) }
+                    let inputs = source.enumerated().map { TranslationSession.Request(sourceText:$0.element.original,clientIdentifier:String($0.offset)) }
                     let results = try await session.translations(from:inputs)
-                    guard !Task.isCancelled, language == lang, generation == retry else {return}
-                    var output = Array(repeating:"",count:source.count)
+                    guard !Task.isCancelled, generation == token else {return}
+                    var output = source
                     for item in results {
-                        if let id = item.clientIdentifier, let i = Int(id), output.indices.contains(i) { output[i] = item.targetText }
+                        if let id = item.clientIdentifier, let i = Int(id), output.indices.contains(i) {
+                            output[i].translated = item.targetText
+                        }
                     }
-                    translated = output
-                    status = "按识别顺序显示，竖排和手写字可能有误。"
+                    regions = output
+                    status = "翻译完成；竖排、手写字和文字排版可能有误。"
+                    if let cacheURL, output.allSatisfy({ !$0.translated.isEmpty }) { Self.writeCache(output,to:cacheURL) }
                 } catch {
-                    if !Task.isCancelled && language == lang && generation == retry { status = "翻译未完成，请检查系统语言包。"+error.localizedDescription }
+                    if !Task.isCancelled && generation == token { status = "翻译未完成，请检查系统语言包。"+error.localizedDescription }
                 }
             }
         }

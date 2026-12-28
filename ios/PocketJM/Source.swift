@@ -76,6 +76,7 @@ enum LocalEngine {
                 PJWarm()
                 try BackgroundDownloads.smokeRestore()
                 try await CatalogSearch.smoke()
+                try await AuthorizedCatalogSmoke.run()
                 try? fm.removeItem(at:folder("sample"))
                 let partial = try download("partial")
                 guard partial.missing == [1], partial.pendingCode == "sample",

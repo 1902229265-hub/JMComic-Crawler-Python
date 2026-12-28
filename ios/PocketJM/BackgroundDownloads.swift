@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import ZIPFoundation
 import Foundation
 
 extension Notification.Name {
@@ -34,6 +35,22 @@ struct BackgroundJob: Codable, Sendable {
     var plannedAt: Date? = nil
     var firstPageAt: Date? = nil
     var transferFinishedAt: Date? = nil
+}
+private struct RestoreCheckpoint: Codable, Equatable {
+    struct Stamp: Codable, Equatable {
+        let size: Int64
+        let inode: UInt64
+        let modification: Date
+        static func read(_ url:URL) throws -> Stamp {
+            let attributes = try FileManager.default.attributesOfItem(atPath:url.path)
+            guard let size = (attributes[.size] as? NSNumber)?.int64Value,
+                  let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value,
+                  let modification = attributes[.modificationDate] as? Date else { throw Issue("无法读取文件状态") }
+            return Stamp(size:size,inode:inode,modification:modification)
+        }
+    }
+    let raw: Stamp
+    let decoded: Stamp
 }
 private struct RestoreFailure: LocalizedError {
     let index: Int
@@ -70,7 +87,9 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         config.sessionSendsLaunchEvents = true
         config.isDiscretionary = false
         config.allowsCellularAccess = true
-        config.httpMaximumConnectionsPerHost = 4
+        // A modest limit; iOS may schedule fewer transfers. No extra concurrent
+        // decoders, and explicit access/rate-limit responses still pause the job.
+        config.httpMaximumConnectionsPerHost = 8
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 24 * 60 * 60
         config.httpShouldSetCookies = false
@@ -438,13 +457,34 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         var restoredBytes: Int64 = 0
         for (index,page) in job.pages.enumerated() {
             try autoreleasepool {
+                let rawFile = raw(job.id,index)
+                let rawSize = Int64(try rawFile.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0)
+                guard rawSize > 0, rawSize <= Self.maxPage else { throw RestoreFailure(index:index,message:"图片还原失败") }
+                let checkpointURL = work.appendingPathComponent("\(index).restored.json")
+                let rawStamp = try RestoreCheckpoint.Stamp.read(rawFile)
+                if let data = try? Data(contentsOf:checkpointURL),
+                   let checkpoint = try? JSONDecoder().decode(RestoreCheckpoint.self,from:data),
+                   checkpoint.raw == rawStamp,
+                   let saved = try? RestoreCheckpoint.Stamp.read(book.page(index)), saved == checkpoint.decoded,
+                   saved.size > 0, saved.size <= Self.maxPage {
+                    let validated = try Data(contentsOf:book.page(index),options:.mappedIfSafe)
+                    try book.validate(validated,at:index)
+                    guard restoredBytes <= Self.maxTotal - saved.size else { throw Issue("还原后文件大小超限") }
+                    restoredBytes += saved.size
+                    return
+                }
                 let output = work.appendingPathComponent("\(index)" + page.suffix)
                 defer { try? fm.removeItem(at: output) }
-                let reason = PJDecodeBackground(raw(job.id,index).path, output.path, page.url, page.scramble, page.decode)
+                let reason = PJDecodeBackground(rawFile.path, output.path, page.url, page.scramble, page.decode)
                 guard reason.isEmpty else { throw RestoreFailure(index: index, message: reason) }
                 let size = Int64(try output.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
                 guard size > 0, size <= Self.maxPage, restoredBytes <= Self.maxTotal - size else { throw Issue("还原后文件大小超限") }
                 try book.validateAndMove(output, at: index)
+                let checkpoint = RestoreCheckpoint(raw:rawStamp,decoded:try RestoreCheckpoint.Stamp.read(book.page(index)))
+                // Raw inputs are immutable files owned by this job. A replacement
+                // changes the inode or modification stamp; on reuse the restored
+                // image is validated again. No stamp can publish an incomplete book.
+                try JSONEncoder().encode(checkpoint).write(to:checkpointURL,options:.atomic)
                 restoredBytes += size
             }
             book.count += 1
@@ -528,6 +568,27 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
             for index in pages.indices {
                 let original = try Data(contentsOf: book.page(index))
                 guard try Data(contentsOf: copy.page(index)) == original else { throw Issue("Archive 12-page order or bytes") }
+            }
+            if !cbz {
+                let extracted = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+                try fm.createDirectory(at:extracted,withIntermediateDirectories:false)
+                defer { try? fm.removeItem(at:extracted) }
+                try fm.unzipItem(at:archive,to:extracted)
+                let extractedCopy = try Shelf.importFile(extracted)
+                defer { try? fm.removeItem(at:extractedCopy.folder) }
+                guard extractedCopy.title == book.title, extractedCopy.count == book.count else { throw Issue("Extracted manifest title/count") }
+                for index in pages.indices {
+                    guard try Data(contentsOf:extractedCopy.page(index)) == Data(contentsOf:book.page(index)) else { throw Issue("Extracted manifest order/bytes") }
+                }
+                try fm.removeItem(at:extracted.appendingPathComponent("00001.png"))
+                let before = Set(Shelf.all().map(\.id))
+                do {
+                    let invalid = try Shelf.importFile(extracted)
+                    try? fm.removeItem(at:invalid.folder)
+                    throw Issue("Manifest missing page accepted")
+                } catch let error as Issue where error.message != "Manifest missing page accepted" {
+                    guard Set(Shelf.all().map(\.id)) == before else { throw Issue("Manifest partial book published") }
+                }
             }
         }
     }
