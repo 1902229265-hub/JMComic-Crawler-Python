@@ -232,7 +232,7 @@ NSString *PJRun(NSString *code,NSString *directory,int mode) {
         if (failure) return [NSString stringWithFormat:@"{\"error\":\"%@\"}",failure];
         PyGILState_STATE state=PyGILState_Ensure();
         PyObject *engine=PyImport_ImportModule("pocket");
-        PyObject *value=engine ? PyObject_CallMethod(engine,"run","ssi",code.UTF8String,directory.fileSystemRepresentation,mode):NULL;
+        PyObject *value=engine ? PyObject_CallMethod(engine,mode == -1 ? "background_plan" : "run","ssi",code.UTF8String,directory.fileSystemRepresentation,mode):NULL;
         NSString *answer=@"{\"error\":\"Python 模块载入失败\"}";
         if (value && PyUnicode_Check(value)) answer=[NSString stringWithUTF8String:PyUnicode_AsUTF8(value)];
         if (PyErr_Occurred()) {
@@ -242,6 +242,22 @@ NSString *PJRun(NSString *code,NSString *directory,int mode) {
         Py_XDECREF(value); Py_XDECREF(engine);
         PyGILState_Release(state);
         atomic_store(&stage,5);
+        return answer;
+    }
+}
+
+NSString *PJDecodeBackground(NSString *raw, NSString *output, NSString *url, int scramble, BOOL decode) {
+    @synchronized ([NSBundle mainBundle]) {
+        NSString *failure=startEngine();
+        if (failure) return failure;
+        PyGILState_STATE state=PyGILState_Ensure();
+        PyObject *engine=PyImport_ImportModule("pocket");
+        PyObject *value=engine ? PyObject_CallMethod(engine,"background_decode","sssii",raw.fileSystemRepresentation,output.fileSystemRepresentation,url.UTF8String,scramble,(int)decode):NULL;
+        NSString *answer=@"图片还原引擎失败";
+        if (value && PyUnicode_Check(value)) answer=[NSString stringWithUTF8String:PyUnicode_AsUTF8(value)];
+        PyErr_Clear();
+        Py_XDECREF(value); Py_XDECREF(engine);
+        PyGILState_Release(state);
         return answer;
     }
 }

@@ -74,13 +74,17 @@ enum LocalEngine {
             var status = "FAIL"
             do {
                 PJWarm()
+                try BackgroundDownloads.smokeRestore()
+                try await CatalogSearch.smoke()
                 try? fm.removeItem(at:folder("sample"))
                 let partial = try download("partial")
                 guard partial.missing == [1], partial.pendingCode == "sample",
                       fm.fileExists(atPath:partial.page(2).path) else { throw Issue("Missing gap") }
-                if let unexpected = try? partial.imageArchive(cbz: true) {
-                    try? fm.removeItem(at: unexpected.deletingLastPathComponent())
-                    throw Issue("Incomplete book exported")
+                for cbz in [true,false] {
+                    if let unexpected = try? partial.imageArchive(cbz: cbz) {
+                        try? fm.removeItem(at: unexpected.deletingLastPathComponent())
+                        throw Issue("Incomplete book exported")
+                    }
                 }
                 let repaired = try download("sample")
                 guard repaired.pendingCode == nil, repaired.count == 3,

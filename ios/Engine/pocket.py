@@ -298,3 +298,69 @@ def run(code,directory,mode=0):
             traceback.print_exc()
         reason=errors[-1] if errors else ('设备存储异常' if isinstance(e,OSError) else '获取作品或章节失败')
         return json.dumps({'error':reason+'。已保留下载进度，可重新输入相同编号。'})
+
+
+# Background transfer planning deliberately does not download or decode any images.
+# Keep the original foreground downloader unchanged.
+def background_plan(code, directory, mode):
+    global window,total,routes
+    blocked.clear()
+    errors.clear()
+    total=0
+    window=Window(0)
+    routes=None
+    try:
+        if not (code.isascii() and code.isdigit() and 1<=len(code)<=9 and not code.startswith('0')):
+            raise ValueError('bad id')
+        order_api()
+        opt=jm.JmOption.construct({'log':False,
+          'dir_rule':{'base_dir':str(Path(directory).resolve()),'rule':'Bd / Pid'},
+          'client':{'impl':'api','postman':{'type':'apple'},'retry_times':1},
+          'download':{'cache':True}})
+        client=opt.build_jm_client()
+        album=client.get_album_detail(code)
+        pages=[]
+        for photo in album:
+            if blocked.is_set() or _pocket.cancelled():raise RuntimeError('stopped')
+            client.check_photo(photo)
+            if not len(photo):raise ValueError('empty chapter')
+            for image in photo:
+                if blocked.is_set() or _pocket.cancelled():raise RuntimeError('stopped')
+                url=image.download_url
+                parts=urlsplit(url)
+                if parts.scheme!='https' or not parts.hostname or parts.username or not parts.path.startswith('/media/'):
+                    raise ValueError('invalid image URL')
+                # Use the same image header hook as the foreground API client.
+                kwargs={'headers':jm.JmModuleConfig.new_html_headers()}
+                client.update_request_with_specify_domain(kwargs,parts.hostname,is_image=True)
+                forbidden={'host','content-length','accept-encoding','connection','cookie','authorization','token','tokenparam'}
+                headers={str(k):str(v) for k,v in kwargs['headers'].items() if k.lower() not in forbidden}
+                suffix=Path(opt.decide_image_filepath(image,ensure_exists=False)).suffix.lower()
+                if suffix not in ('.jpg','.jpeg','.webp','.png','.gif','.bmp','.heic'):
+                    raise ValueError('unsupported suffix')
+                pages.append({'url':url,'headers':headers,'scramble':int(image.scramble_id),
+                              'suffix':suffix,'decode':bool(opt.decide_download_image_decode(image)),
+                              'identity':parts.path})
+                if len(pages)>2000:raise ValueError('too many pages')
+        if not pages:raise ValueError('empty work')
+        return json.dumps({'title':str(album.name)[:100],'pages':pages})
+    except Exception:
+        return json.dumps({'error':(errors[-1] if errors else '无法准备完整章节列表')+'。请在前台重试。'})
+
+def background_decode(raw_path, output_path, url, scramble, decode):
+    """Use the existing restore implementation on a completed local transfer."""
+    try:
+        raw=Path(raw_path)
+        if not 0<raw.stat().st_size<=33554432:raise ValueError('size')
+        data=raw.read_bytes()
+        _pocket.dimensions(data)
+        reply=Reply(data,json.dumps({'url':url,'status':200}))
+        from jmcomic.jm_client_interface import JmImageResp
+        JmImageResp(reply).transfer_to(output_path,scramble,bool(decode),url)
+        if not 0<Path(output_path).stat().st_size<=33554432:raise ValueError('size')
+        _pocket.dimensions(Path(output_path).read_bytes())
+        return ''
+    except OSError:
+        return '保存或读取文件失败'
+    except Exception:
+        return '图片还原失败'

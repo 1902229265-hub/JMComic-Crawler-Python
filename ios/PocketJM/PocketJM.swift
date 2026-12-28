@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 @main
 struct PocketJMApp: App {
+    @UIApplicationDelegateAdaptor(BackgroundAppDelegate.self) private var appDelegate
     init() {
         #if targetEnvironment(simulator)
         LocalEngine.smoke()
@@ -20,6 +21,9 @@ struct Share: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController:UIActivityViewController,context:Context) {}
 }
 struct Home: View {
+    @ObservedObject private var background = BackgroundDownloads.shared
+    @State private var backgroundSheet = false
+    @State private var catalog = false
     @State private var books = Shelf.all()
     @State private var opened: Book?
     @State private var removing: Book?
@@ -53,7 +57,7 @@ struct Home: View {
                 Text("第 \(UserDefaults.standard.integer(forKey:b.key)+1) 页 / 共 \(b.count) 页").font(.caption).foregroundStyle(.secondary)
                 if let code = b.pendingCode {
                     Text(b.warning ?? "有缺页").foregroundStyle(.orange).font(.caption)
-                    Button("补下载 · "+code) { resumeCode = code; online = true }.buttonStyle(.borderless)
+                    Button("补下载 · "+code) { resumeCode = code; online = true }.buttonStyle(.borderless).disabled(background.job != nil || background.busy)
                 }
                 Button("继续阅读") { opened = b }.buttonStyle(.borderless)
             }
@@ -75,8 +79,18 @@ struct Home: View {
                         Label("Pocket JM",systemImage:"books.vertical.fill").font(.title2.bold()).foregroundStyle(.white)
                         HStack {
                             Button("导入 ZIP / CBZ") { importing = true }.buttonStyle(.borderedProminent).tint(.orange).foregroundColor(.black)
-                            Button("编号下载") { resumeCode = ""; online = true }.buttonStyle(.bordered).tint(.white)
+                            Button("编号下载") { resumeCode = ""; online = true }.buttonStyle(.bordered).tint(.white).disabled(background.job != nil || background.busy)
                         }
+                        Button {
+                            backgroundSheet = true
+                        } label: {
+                            Label(background.job == nil ? "后台下载" : "后台下载 · \(background.job?.sizes.count ?? 0)/\(background.job?.pages.count ?? 0)", systemImage: "arrow.down.circle")
+                        }.buttonStyle(.bordered).tint(.white)
+                        Button {
+                            catalog = true
+                        } label: {
+                            Label("多源搜索",systemImage:"magnifyingglass")
+                        }.buttonStyle(.bordered).tint(.white)
                     }.padding(.vertical,10)
                 }.listRowBackground(Color(red:0.07,green:0.25,blue:0.22))
                 Section("本机书架 · \(books.count)") {
@@ -100,6 +114,8 @@ struct Home: View {
             }
         }
         .fullScreenCover(item:$opened,onDismiss:{ revision += 1 }) { Reader(book:$0) }
+        .sheet(isPresented:$backgroundSheet) { BackgroundDownloadView { _ in books = Shelf.all() } }
+        .sheet(isPresented:$catalog) { CatalogSearchView() }
         .sheet(isPresented:$online) { AddOnline(initial:resumeCode) { _ in books = Shelf.all() } }
         .sheet(item:$file) { item in
             Share(url:item.url).onDisappear {

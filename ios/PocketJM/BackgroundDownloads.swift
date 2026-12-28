@@ -1,0 +1,518 @@
+import SwiftUI
+import UIKit
+import Foundation
+
+// One persistent background job. Network transfers run in the system process;
+// image restoration and bookshelf publication happen in the foreground.
+struct BackgroundPage: Codable, Sendable {
+    let url: String
+    let headers: [String: String]
+    let scramble: Int32
+    let suffix: String
+    let decode: Bool
+    let identity: String
+}
+private struct BackgroundPlan: Decodable, Sendable {
+    var title: String?
+    var pages: [BackgroundPage]?
+    var error: String?
+}
+struct BackgroundJob: Codable, Sendable {
+    let id: UUID
+    let code: String
+    let title: String
+    var pages: [BackgroundPage]
+    var sizes: [Int: Int64] = [:]
+    var attempts: [Int: Int] = [:]
+    var failures: [Int: String] = [:]
+    var paused = false
+}
+private struct RestoreFailure: LocalizedError {
+    let index: Int
+    let message: String
+    var errorDescription: String? { "第 \(index + 1) 页：\(message)" }
+}
+
+// URLSession delegate callbacks and all mutable job state are on the main queue.
+@MainActor
+final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URLSessionDownloadDelegate {
+    static let shared = BackgroundDownloads(())
+    nonisolated static let identifier = "app.pocketjm.reader.background.pages.v1"
+    nonisolated static let maxPage: Int64 = 33_554_432
+    nonisolated static let maxTotal: Int64 = 1_073_741_824
+    @Published private(set) var job: BackgroundJob?
+    @Published private(set) var busy = false
+    @Published private(set) var active = 0
+    @Published private(set) var message = ""
+    private var taskIDs: [Int: Int] = [:]
+    private var retryable = Set<Int>()
+    private var completion: (() -> Void)?
+    private var connected = false
+    private var storageFailed = false
+
+    private nonisolated static let root = Shelf.root.deletingLastPathComponent().appendingPathComponent("BackgroundPages", isDirectory: true)
+    private var manifest: URL { Self.root.appendingPathComponent("job.json") }
+    private nonisolated static func folder(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString, isDirectory: true) }
+    private nonisolated static func raw(_ id: UUID, _ index: Int) -> URL { folder(id).appendingPathComponent("\(index).raw") }
+    private lazy var session: URLSession = {
+        let config = URLSessionConfiguration.background(withIdentifier: Self.identifier)
+        config.sessionSendsLaunchEvents = true
+        config.isDiscretionary = false
+        config.allowsCellularAccess = true
+        config.httpMaximumConnectionsPerHost = 4
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 24 * 60 * 60
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        return URLSession(configuration: config, delegate: self, delegateQueue: .main)
+    }()
+
+    private init(_ ignored: Void) {
+        super.init()
+        do {
+            try FileManager.default.createDirectory(at: Self.root, withIntermediateDirectories: true,
+                attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+            var root = Self.root
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try root.setResourceValues(values)
+            if FileManager.default.fileExists(atPath: manifest.path) {
+                var saved = try JSONDecoder().decode(BackgroundJob.self, from: Data(contentsOf: manifest))
+                guard Routes.validNumber(saved.code) == saved.code, Self.valid(saved.pages) else { throw Issue("后台任务记录无效") }
+                saved.sizes = [:]
+                for index in saved.pages.indices {
+                    let url = Self.raw(saved.id, index)
+                    if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                       size > 0, Int64(size) <= Self.maxPage {
+                        saved.sizes[index] = Int64(size)
+                    }
+                }
+                guard saved.sizes.values.reduce(0,+) <= Self.maxTotal else { throw Issue("后台任务超过 1 GB") }
+                job = saved
+            }
+        } catch {
+            message = "无法读取后台任务记录，原始数据已保留：\(error.localizedDescription)"
+            storageFailed = true
+        }
+    }
+
+    private nonisolated static func valid(_ pages: [BackgroundPage]) -> Bool {
+        (1...2000).contains(pages.count) && pages.allSatisfy {
+            guard let url = URL(string: $0.url), url.scheme == "https", url.host != nil, url.user == nil,
+                  url.path.hasPrefix("/media/"), $0.scramble >= 0,
+                  [".jpg",".jpeg",".webp",".png",".gif",".bmp",".heic"].contains($0.suffix) else { return false }
+            return !$0.headers.keys.contains { ["cookie","authorization","token","tokenparam","host","connection","content-length"].contains($0.lowercased()) }
+        }
+    }
+
+    private func persist() -> Bool {
+        guard let job else { return false }
+        do {
+            try JSONEncoder().encode(job).write(to: manifest, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return true
+        } catch {
+            storageFailed = true
+            message = "无法保存任务进度，已停止新增请求：\(error.localizedDescription)"
+            self.job?.paused = true
+            session.getAllTasks { tasks in tasks.forEach { $0.cancel() } }
+            return false
+        }
+    }
+
+    func connect() {
+        guard !connected else { return }
+        connected = true
+        if !storageFailed { busy = true }
+        session.getAllTasks { tasks in
+            DispatchQueue.main.async {
+                for task in tasks {
+                    if let index = self.index(task), self.job?.sizes[index] == nil,
+                       self.taskIDs[index] == nil || self.taskIDs[index] == task.taskIdentifier {
+                        self.taskIDs[index] = task.taskIdentifier
+                        if self.job?.paused == true || self.storageFailed { task.cancel() }
+                    } else { task.cancel() }
+                }
+                self.active = self.taskIDs.count
+                if let job = self.job, !self.storageFailed {
+                    if self.active == 0 && job.sizes.count < job.pages.count {
+                        self.message = "已恢复任务记录，可续传未完成的页面。"
+                    }
+                    _ = self.persist()
+                }
+                self.busy = false
+            }
+        }
+    }
+
+    func finishEvents(_ callback: @escaping () -> Void) {
+        completion = callback
+        connect()
+    }
+
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        let callback = completion
+        completion = nil
+        callback?()
+    }
+
+    private func index(_ task: URLSessionTask) -> Int? {
+        guard let job, let tag = task.taskDescription else { return nil }
+        let parts = tag.split(separator: ":")
+        guard parts.count == 2, String(parts[0]) == job.id.uuidString,
+              let index = Int(parts[1]), job.pages.indices.contains(index) else { return nil }
+        return index
+    }
+
+    func start(_ code: String) {
+        guard !busy, !storageFailed, job == nil, Routes.validNumber(code) == code else { return }
+        busy = true
+        message = "准备全部章节，请先保持前台…"
+        let id = UUID()
+        let folder = Self.folder(id)
+        Task {
+            defer { busy = false }
+            do {
+                let plan = try await Task.detached(priority: .userInitiated) {
+                    let raw = PJRun(code, folder.path, -1)
+                    let plan = try JSONDecoder().decode(BackgroundPlan.self, from: Data(raw.utf8))
+                    if let error = plan.error { throw Issue(error) }
+                    return plan
+                }.value
+                guard let pages = plan.pages, Self.valid(pages) else { throw Issue("后台图片计划无效") }
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                    attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+                job = BackgroundJob(id: id, code: code, title: plan.title ?? "JM " + code, pages: pages)
+                guard persist() else { return }
+                message = "已提交给系统，可切后台或锁屏。"
+                scheduleMissing(reset: false)
+            } catch { message = error.localizedDescription }
+        }
+    }
+
+    func resume() {
+        guard !busy, active == 0, !storageFailed, job != nil else { return }
+        guard let current = job else { return }
+        busy = true
+        message = "刷新章节和图片地址，请保持前台…"
+        Task {
+            defer { busy = false }
+            do {
+                let plan = try await Task.detached(priority: .userInitiated) {
+                    let raw = PJRun(current.code, Self.folder(current.id).path, -1)
+                    let plan = try JSONDecoder().decode(BackgroundPlan.self, from: Data(raw.utf8))
+                    if let error = plan.error { throw Issue(error) }
+                    return plan
+                }.value
+                guard let pages = plan.pages, Self.valid(pages), pages.count == current.pages.count,
+                      zip(pages,current.pages).allSatisfy({ pair in
+                          pair.0.identity == pair.1.identity && pair.0.scramble == pair.1.scramble &&
+                          pair.0.suffix == pair.1.suffix && pair.0.decode == pair.1.decode
+                      }) else { throw Issue("作品页序或还原参数已变化，已保留原任务，不能安全续传") }
+                job?.pages = pages
+                job?.paused = false
+                message = "正在续传未完成的页面…"
+                scheduleMissing(reset: true)
+            } catch { message = error.localizedDescription }
+        }
+    }
+
+    private func scheduleMissing(reset: Bool) {
+        guard let job, !job.paused else { return }
+        let missing = job.pages.indices.filter { job.sizes[$0] == nil && taskIDs[$0] == nil }
+        if reset {
+            for index in missing {
+                self.job?.attempts[index] = 0
+                self.job?.failures.removeValue(forKey: index)
+            }
+        }
+        // Persist attempts once before starting the batch, including all task identities.
+        let indices = missing.filter { (self.job?.attempts[$0] ?? 0) < 3 }
+        for index in indices { self.job?.attempts[index, default: 0] += 1 }
+        guard persist() else { return }
+        for index in indices { enqueue(index) }
+    }
+
+    private func enqueue(_ index: Int, delayed: Bool = false) {
+        guard let job, !job.paused, !storageFailed, job.sizes[index] == nil, taskIDs[index] == nil,
+              let url = URL(string: job.pages[index].url) else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        for (key,value) in job.pages[index].headers { request.setValue(value, forHTTPHeaderField: key) }
+        let task = session.downloadTask(with: request)
+        task.taskDescription = "\(job.id.uuidString):\(index)"
+        if delayed { task.earliestBeginDate = Date().addingTimeInterval(3 * Double(job.attempts[index] ?? 1)) }
+        taskIDs[index] = task.taskIdentifier
+        active = taskIDs.count
+        task.resume()
+    }
+
+    func discard() {
+        guard !busy, active == 0, let job else { return }
+        do {
+            try FileManager.default.removeItem(at: manifest)
+            self.job = nil
+            try? FileManager.default.removeItem(at: Self.folder(job.id))
+            if !Shelf.all().contains(where: { $0.id == job.id }) {
+                try? FileManager.default.removeItem(at: Shelf.root.appendingPathComponent(job.id.uuidString))
+            }
+            message = "已删除后台任务"
+        } catch { message = error.localizedDescription }
+    }
+
+    func pause() {
+        guard job != nil else { return }
+        job?.paused = true
+        _ = persist()
+        message = "正在暂停，已完成页面保留。"
+        session.getAllTasks { tasks in tasks.forEach { $0.cancel() } }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        guard let index = index(downloadTask), job?.sizes[index] == nil else { return }
+        if totalBytesWritten > Self.maxPage || totalBytesExpectedToWrite > Self.maxPage {
+            job?.failures[index] = "单页超过 32 MB"
+            _ = persist()
+            downloadTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard let index = index(downloadTask), let job, job.sizes[index] == nil, !storageFailed else { return }
+        guard let response = downloadTask.response as? HTTPURLResponse,
+              response.url?.scheme == "https", response.statusCode == 200 else {
+            let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+            self.job?.failures[index] = "HTTP \(status)"
+            if [401,403,429,451].contains(status) {
+                pause()
+                message = "服务器拒绝或限制请求（HTTP \(status)），已暂停，请确认权限后再继续。"
+            } else if status == 408 || (500...599).contains(status) {
+                retryable.insert(index)
+            }
+            _ = persist()
+            return
+        }
+        do {
+            let size = Int64(try location.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+            guard size > 0, size <= Self.maxPage else { throw Issue("单页大小无效") }
+            guard job.sizes.values.reduce(0,+) + size <= Self.maxTotal else {
+                pause()
+                throw Issue("超过 1 GB，已暂停")
+            }
+            let destination = Self.raw(job.id, index)
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.removeItem(at: destination)
+            }
+            // The temporary URL expires when this callback returns.
+            try FileManager.default.moveItem(at: location, to: destination)
+            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: destination.path)
+            self.job?.sizes[index] = size
+            self.job?.failures.removeValue(forKey: index)
+        } catch { self.job?.failures[index] = error.localizedDescription }
+        _ = persist()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let index = index(task), let job else { return }
+        // Ignore a stale completion if a newer retry already owns this page.
+        if let current = taskIDs[index], current != task.taskIdentifier { return }
+        taskIDs.removeValue(forKey: index)
+        active = taskIDs.count
+        let candidate = retryable.remove(index) != nil
+        if job.sizes[index] == nil {
+            let errorCode = (error as NSError?)?.code
+            let transient = [NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet,
+                             NSURLErrorCannotConnectToHost, NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed].contains(errorCode ?? 0)
+            if job.failures[index] == nil { self.job?.failures[index] = error?.localizedDescription ?? "未保存图片" }
+            if !job.paused, !storageFailed, (candidate || (transient && job.failures[index] == nil)), (job.attempts[index] ?? 0) < 3 {
+                self.job?.attempts[index, default: 0] += 1
+                self.job?.failures.removeValue(forKey: index)
+                if persist() { enqueue(index, delayed: true) }
+            }
+        }
+        _ = persist()
+        if active == 0 {
+            if self.job?.sizes.count == job.pages.count {
+                message = "图片传输完成，回到应用后可还原并保存到书架。"
+            } else if !job.paused { message = "还有未完成页面，可点击续传。" }
+        }
+    }
+
+    func save(completed: @escaping (Book) -> Void) {
+        guard !busy, active == 0, !storageFailed, let job, job.sizes.count == job.pages.count else { return }
+        busy = true
+        message = "正在还原图片并保存书架，请保持前台…"
+        Task {
+            defer { busy = false }
+            do {
+                let book = try await Task.detached(priority: .userInitiated) { try Self.restore(job) }.value
+                // Publish before cleanup; if interrupted, restore() recognizes the committed book ID.
+                completed(book)
+                try FileManager.default.removeItem(at: manifest)
+                self.job = nil
+                try? FileManager.default.removeItem(at: Self.folder(job.id))
+                message = "已保存到书架"
+            } catch let failure as RestoreFailure {
+                // Only a bad raw image is discarded; other restored/downloaded pages remain.
+                if failure.message == "图片还原失败" {
+                    do {
+                        try FileManager.default.removeItem(at: Self.raw(job.id, failure.index))
+                        self.job?.sizes.removeValue(forKey: failure.index)
+                        self.job?.failures[failure.index] = failure.message
+                        _ = persist()
+                    } catch { message = error.localizedDescription; return }
+                }
+                message = failure.localizedDescription
+            } catch { message = error.localizedDescription }
+        }
+    }
+
+    private nonisolated static func restore(_ job: BackgroundJob) throws -> Book {
+        let fm = FileManager.default
+        if let existing = Shelf.all().first(where: { $0.id == job.id }) { return existing }
+        var book = Book(id: job.id, title: job.title, count: 0)
+        try fm.createDirectory(at: book.folder, withIntermediateDirectories: true)
+        let work = folder(job.id)
+        var restoredBytes: Int64 = 0
+        for (index,page) in job.pages.enumerated() {
+            try autoreleasepool {
+                let output = work.appendingPathComponent("\(index)" + page.suffix)
+                defer { try? fm.removeItem(at: output) }
+                let reason = PJDecodeBackground(raw(job.id,index).path, output.path, page.url, page.scramble, page.decode)
+                guard reason.isEmpty else { throw RestoreFailure(index: index, message: reason) }
+                let data = try Data(contentsOf: output, options: .mappedIfSafe)
+                restoredBytes += Int64(data.count)
+                guard restoredBytes <= Self.maxTotal else { throw Issue("还原后超过 1 GB") }
+                try book.validateAndStore(data, at: index)
+            }
+            book.count += 1
+        }
+        try Shelf.commit(book)
+        return book
+    }
+    #if targetEnvironment(simulator)
+    nonisolated static func smokeRestore() throws {
+        let fm = FileManager.default
+        let id = UUID()
+        let jobFolder = folder(id)
+        defer {
+            try? fm.removeItem(at: jobFolder)
+            try? fm.removeItem(at: Shelf.root.appendingPathComponent(id.uuidString))
+        }
+        try fm.createDirectory(at: jobFolder, withIntermediateDirectories: true)
+        let pages = (0..<12).map { index in
+            BackgroundPage(url: "https://example.invalid/media/photos/1/\(index).png",
+                headers: [:], scramble: 1, suffix: ".png", decode: false, identity: "/media/photos/1/\(index).png")
+        }
+        let job = BackgroundJob(id: id, code: "1", title: "后台测试（中文）", pages: pages)
+        for index in pages.indices {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let data = UIGraphicsImageRenderer(size: CGSize(width: CGFloat(16 + index), height: 16), format: format).pngData { context in
+                UIColor.black.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: CGFloat(16 + index), height: 16))
+            }
+            try data.write(to: raw(id, index))
+        }
+        let last = raw(id, pages.count - 1)
+        let correct = try Data(contentsOf: last)
+        try Data([0]).write(to: last)
+        do {
+            _ = try restore(job)
+            throw Issue("Background accepted invalid image")
+        } catch is RestoreFailure {
+            guard !Shelf.all().contains(where: { $0.id == id }) else { throw Issue("Background published incomplete book") }
+        }
+        try correct.write(to: last)
+        let book = try restore(job)
+        guard book.count == pages.count else { throw Issue("Background count") }
+        for index in pages.indices {
+            let original = try Data(contentsOf: raw(id, index))
+            guard try Data(contentsOf: book.page(index)) == original else { throw Issue("Background image mismatch") }
+        }
+        guard try restore(job).id == book.id else { throw Issue("Background duplicate book") }
+        for cbz in [true,false] {
+            let archive = try book.imageArchive(cbz: cbz)
+            defer { try? fm.removeItem(at: archive.deletingLastPathComponent()) }
+            guard archive.deletingPathExtension().lastPathComponent == book.title else { throw Issue("Archive Chinese title") }
+            let copy = try Shelf.importFile(archive)
+            defer { try? fm.removeItem(at: copy.folder) }
+            guard copy.count == book.count else { throw Issue("Archive 12-page count") }
+            for index in pages.indices {
+                let original = try Data(contentsOf: book.page(index))
+                guard try Data(contentsOf: copy.page(index)) == original else { throw Issue("Archive 12-page order or bytes") }
+            }
+        }
+    }
+    #endif
+
+}
+
+final class BackgroundAppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        BackgroundDownloads.shared.connect()
+        return true
+    }
+    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
+        guard identifier == BackgroundDownloads.identifier else { completionHandler(); return }
+        BackgroundDownloads.shared.finishEvents(completionHandler)
+    }
+}
+
+struct BackgroundDownloadView: View {
+    @ObservedObject var manager = BackgroundDownloads.shared
+    @State private var code = ""
+    @State private var confirmDiscard = false
+    @Environment(\.dismiss) private var dismiss
+    let completed: (Book) -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let job = manager.job {
+                    Section {
+                        Text(job.title).font(.headline)
+                        ProgressView(value: Double(job.sizes.count), total: Double(job.pages.count))
+                        Text("已接收 \(job.sizes.count) / \(job.pages.count) 页 · \(manager.active) 个系统任务")
+                        if !job.failures.isEmpty {
+                            Text("未完成 \(job.failures.count) 页 · \(job.failures.sorted(by: {$0.key < $1.key}).first?.value ?? "")")
+                                .foregroundStyle(.secondary)
+                        }
+                        if manager.active > 0 {
+                            Button("暂停并保留进度") { manager.pause() }.disabled(job.paused)
+                        } else if job.sizes.count == job.pages.count {
+                            Button("还原并保存到书架") { manager.save { book in completed(book); dismiss() } }
+                                .disabled(manager.busy)
+                        } else {
+                            Button("续传 / 重试失败页面") { manager.resume() }.disabled(manager.busy)
+                        }
+                        if manager.active == 0 {
+                            Button("删除后台任务", role: .destructive) { confirmDiscard = true }.disabled(manager.busy)
+                        }
+                    }
+                } else {
+                    Section {
+                        TextField("作品编号", text: $code).keyboardType(.numberPad)
+                        Button("开始后台下载") { manager.start(code) }
+                            .disabled(manager.busy || Routes.validNumber(code) == nil)
+                    }
+                }
+                if !manager.message.isEmpty { Text(manager.message).font(.callout) }
+                Section {
+                    Text("准备章节时请保持前台。任务提交后可锁屏或切换应用，传输速度由 iOS 调度。强制退出会停止后台传输，重新打开可按页续传。完成后回到此处还原图片并保存书架。仅保存有权下载的内容。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("后台下载")
+            .toolbar { Button("关闭") { dismiss() }.disabled(manager.busy) }
+            .interactiveDismissDisabled(manager.busy)
+            .confirmationDialog("删除此后台任务及未入库图片？", isPresented: $confirmDiscard, titleVisibility: .visible) {
+                Button("删除任务", role: .destructive) { manager.discard() }
+                Button("取消", role: .cancel) {}
+            }
+        }
+    }
+}
