@@ -37,6 +37,13 @@ actor Ahead {
     private var current:PageJob?
     private var queued=[PageJob:Double]()
     private var low=Set<Int>()
+    // Keep the requested key for UI identity, but store and look up the actual backend.
+    private var cpuFallback:Int?
+    private func effective(_ job:PageJob)->PageJob {
+        var actual=job
+        if cpuFallback != nil {actual.coreML=false}
+        return actual
+    }
     private var memoryOnly=Set<PageJob>()
     private var completed=Set<PageJob>()
     private var failed=Set<PageJob>()
@@ -178,24 +185,26 @@ actor Ahead {
     }
     private func hit(_ j:PageJob,_ timing:PageTiming)->Bool {
         let start=now
-        let ram=memory.object(forKey:j.key as NSString)
-        let found=ram ?? cached(j.key)
+        let actual=effective(j)
+        if j.coreML {timing.fallback=cpuFallback}
+        let ram=memory.object(forKey:actual.key as NSString)
+        let found=ram ?? cached(actual.key)
         timing.cache+=now-start
         guard let image=found else {return false}
         timing.tier=ram == nil ? "disk":"memory"
         let elapsed=ms(start)
         let type=ram == nil ? "磁盘" : "内存"
-        record("hit \(j.label) cache=\(type) readMs=\(elapsed)")
-        if ram != nil && memoryOnly.contains(j) {
+        record("hit \(actual.label) cache=\(type) readMs=\(elapsed)")
+        if ram != nil && memoryOnly.contains(actual) {
             completed.remove(j)
             failed.insert(j)
             timing.disk="failed"
         } else {
-            memoryOnly.remove(j)
+            memoryOnly.remove(actual)
             failed.remove(j)
             completed.insert(j)
         }
-        record("timing \(j.label) \(timing.log)")
+        record("timing \(effective(j).label) \(timing.log)")
         if current == j {send(.ready(image,timing.details,timing.id))}
         return true
     }
@@ -211,6 +220,7 @@ actor Ahead {
             record("policy inactive window=0")
             return
         }
+        if job.paint && !job.coreML {cpuFallback=nil}
         count=book.count
         completed.remove(job)
         failed.remove(job)
@@ -266,25 +276,31 @@ actor Ahead {
                 timing.decode=now-decodeStart
                 record("source \(j.label) local=true size=\(img.size)")
                 let start=now
-                let result=try await predict(img,j,book,timing)
+                var actual=effective(j)
+                let result=try await predict(img,actual,book,timing)
+                if j.coreML,let code=timing.fallback,cpuFallback == nil {
+                    cpuFallback=code
+                    record("coreMLFallback p=\(j.index+1) code=\(code) actual=CPU")
+                }
+                if timing.fallback != nil {actual.coreML=false}
                 let elapsed=ms(start)
                 let image=result.0
                 let saveStart=now
-                memory.setObject(image,forKey:j.key as NSString,cost:Int(image.size.width*image.size.height*4))
-                do {try save(image,j.key);timing.disk="ok"}
+                memory.setObject(image,forKey:actual.key as NSString,cost:Int(image.size.width*image.size.height*4))
+                do {try save(image,actual.key);timing.disk="ok"}
                 catch {timing.disk="failed";record("diskFailure \(j.label) code=\((error as NSError).code)")}
                 timing.save=now-saveStart
                 if timing.disk=="ok" {
-                    memoryOnly.remove(j)
+                    memoryOnly.remove(actual)
                     failed.remove(j)
                     completed.insert(j)
-                    record("complete \(j.label) inferMs=\(result.1) processMs=\(elapsed) stale=\(j != current)")
+                    record("complete \(actual.label) inferMs=\(result.1) processMs=\(elapsed) stale=\(j != current)")
                 } else {
-                    memoryOnly.insert(j)
+                    memoryOnly.insert(actual)
                     completed.remove(j)
                     failed.insert(j)
                 }
-                record("timing \(j.label) \(timing.log)")
+                record("timing \(actual.label) \(timing.log)")
                 if current == j {send(.ready(image,timing.details,timing.id))}
             } catch {
                 record("timing failed \(j.label) \(timing.log)")

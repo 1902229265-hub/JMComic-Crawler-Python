@@ -143,7 +143,7 @@ enum LocalEngine {
                         guard let stored = await q.cached("smoke"), stored.size == input.size else {throw Issue("cache error")}
                         #if targetEnvironment(simulator)
                         try await Ahead().exercise(testBook)
-                        status+=" priority+retain+skip+stale-save"
+                        status+=" priority+retain+skip+stale-save+disk-failure"
                         #endif
                         let fine=PageTiming()
                         let guided=try await Painter.shared.measured(input,job:cpu,cover:testBook.page(0),timing:fine,report:{_,_ in}).0
@@ -159,6 +159,27 @@ enum LocalEngine {
                         let plainImage=try PageAI().paint(input,cover:nil,fast:false,coreML:false,noSAM:true,timing:plainTiming)
                         guard plainImage.size==input.size,plainTiming.sam==nil,(plainTiming.generator ?? 0)>0 else {throw Issue("512 without SAM")}
                         status+=" noSAM512"
+                        guard PageAI.fallbackCode(Issue("CoreML error -14")) == -14,
+                              PageAI.fallbackCode(Issue("error -140")) == nil,
+                              PageAI.fallbackCode(LowChroma()) == nil else {throw Issue("fallback matching")}
+                        // Simulator refuses the provider at session creation. Exercise actual CPU retry.
+                        let ml=PageJob(id:testBook.id,index:0,scale:1,paint:true,fast:true,coreML:true)
+                        var fallbackCPU=ml
+                        fallbackCPU.coreML=false
+                        var one=testBook
+                        one.count=1
+                        let fallbackQueue=Ahead()
+                        await fallbackQueue.focus(one,ml,revision:1){_ in}
+                        await fallbackQueue.idle()
+                        let cpuSaved=await fallbackQueue.cached(fallbackCPU.key)
+                        let mlSaved=await fallbackQueue.cached(ml.key)
+                        let fallbackLog=await fallbackQueue.log()
+                        guard cpuSaved != nil,mlSaved == nil,fallbackLog.contains("coreMLFallback") else {throw Issue("CPU fallback cache")}
+                        await fallbackQueue.focus(one,ml,revision:2){_ in}
+                        await fallbackQueue.idle()
+                        let replay=await fallbackQueue.log()
+                        guard replay.contains("cacheHit=true") else {throw Issue("fallback replay")}
+                        status+=" fallback-CPU+cache"
                         try await ColorTrace.smoke(testBook.page(0))
                         status+=" color-zip+highlight"
                         for model in [Weights.lite, .scale, .paint] {

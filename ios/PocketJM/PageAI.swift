@@ -2,12 +2,24 @@ import UIKit
 import ImageIO
 
 final class PageAI {
+    private struct LoadFailure:Error {let cause:Error}
+    static func fallbackCode(_ error:Error)->Int? {
+        let load=error as? LoadFailure
+        let e=(load?.cause ?? error) as NSError
+        if e.code == -14 || e.localizedDescription.range(of:#"(?<![0-9])-14(?![0-9])"#,options:.regularExpression) != nil {return -14}
+        return load == nil ? nil : e.code
+    }
     private var art:PJModel?
     private var color:PJModel?
     private var sam:PJModel?
     private var accelerated=false
     private func model(_ name:String) throws -> PJModel {
-        try PJModel(path:Bundle.main.bundleURL.appendingPathComponent(name+".onnx").path,accelerate:accelerated && name != "art")
+        let useML=accelerated && name != "art"
+        do {return try PJModel(path:Bundle.main.bundleURL.appendingPathComponent(name+".onnx").path,accelerate:useML)}
+        catch {
+            if useML {throw LoadFailure(cause:error)}
+            throw error
+        }
     }
     private func pixels(_ image:UIImage,_ w:Int,_ h:Int) throws -> [UInt8] {
         var rgba=[UInt8](repeating:255,count:w*h*4)
@@ -30,6 +42,21 @@ final class PageAI {
     }
     private func byte(_ x:Float)->UInt8 { UInt8(max(0,min(255,x*255+0.5))) }
     func paint(_ source:UIImage,cover:URL?,fast:Bool,coreML:Bool,noSAM:Bool=false,trace:ColorTrace?=nil,timing:PageTiming?=nil) throws -> UIImage {
+        do {
+            return try runPaint(source,fast:fast,coreML:coreML,noSAM:noSAM,trace:trace,timing:timing)
+        } catch {
+            guard coreML,let code=Self.fallbackCode(error) else {throw error}
+            timing?.fallback=code
+            timing?.sam=nil
+            timing?.generator=nil
+            timing?.composite=nil
+            trace?.report.append("Core ML fallback code=\(code) → CPU")
+            // Discard both sessions and recompute all features on CPU once.
+            PJResetTimer()
+            return try runPaint(source,fast:fast,coreML:false,noSAM:noSAM,trace:trace,timing:timing)
+        }
+    }
+    private func runPaint(_ source:UIImage,fast:Bool,coreML:Bool,noSAM:Bool,trace:ColorTrace?,timing:PageTiming?) throws -> UIImage {
         if accelerated != coreML {
             color=nil
             sam=nil

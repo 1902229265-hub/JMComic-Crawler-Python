@@ -19,15 +19,17 @@ final class PageTiming {
     var composite:Double?
     var save:Double?
     var disk="skipped"
+    var fallback:Int?
     var ort:Double?
     var log:String {
         let ms=Self.ms
-        return "attempt=\(id) cacheHit=\(tier != "miss") tier=\(tier) cacheMs=\(ms(cache)) queueMs=\(ms(queue)) decodeMs=\(ms(decode)) samMs=\(ms(sam)) generatorMs=\(ms(generator)) compositeMs=\(ms(composite)) saveMs=\(ms(save)) disk=\(disk) ortMs=\(ms(ort))"
+        return "attempt=\(id) cacheHit=\(tier != "miss") tier=\(tier) cacheMs=\(ms(cache)) queueMs=\(ms(queue)) decodeMs=\(ms(decode)) samMs=\(ms(sam)) generatorMs=\(ms(generator)) compositeMs=\(ms(composite)) saveMs=\(ms(save)) disk=\(disk) ortMs=\(ms(ort)) fallbackCode=\(fallback.map{String($0)} ?? "-")"
     }
     var details:String {
         let ms=Self.ms
         let label=tier == "miss" ? "未命中" : (tier == "memory" ? "内存命中" : "磁盘命中")
         var rows=["\(label) \(ms(cache)) · 排队 \(ms(queue))"]
+        if let fallback {rows.append("Core ML → CPU（\(fallback)）")}
         if tier=="miss" {
             rows.append("原图 \(ms(decode)) · 推理 \(ms(ort))")
             if generator != nil {rows.append("SAM \(ms(sam)) · 生成 \(ms(generator))")}
