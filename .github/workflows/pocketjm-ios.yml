@@ -39,7 +39,7 @@ jobs:
           retention-days: 1
   ipa:
     needs: models
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 55
     defaults:
       run:
