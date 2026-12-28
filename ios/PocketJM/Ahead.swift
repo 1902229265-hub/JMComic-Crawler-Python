@@ -36,6 +36,7 @@ actor Ahead {
     private var current:PageJob?
     private var queued=[PageJob:Double]()
     private var low=Set<Int>()
+    private var memoryOnly=Set<PageJob>()
     private var completed=Set<PageJob>()
     private var failed=Set<PageJob>()
     private var generation=0
@@ -63,6 +64,9 @@ actor Ahead {
     }
     func cached(_ key:String)->UIImage? { UIImage(contentsOfFile:file(key).path) }
     func save(_ image:UIImage,_ key:String) throws {
+        #if targetEnvironment(simulator)
+        if rejectKey==key {throw Issue("injected write failure")}
+        #endif
         let fm=FileManager.default
         try fm.createDirectory(at:folder,withIntermediateDirectories:true)
         guard let data=image.jpegData(compressionQuality:0.95) else {throw Issue("缓存写入失败")}
@@ -82,6 +86,7 @@ actor Ahead {
         return heat == .serious ? 2:5
     }
     #if targetEnvironment(simulator)
+    private var rejectKey:String?
     private var fixture=false
     private var paused=false
     private var attempts=[Int]()
@@ -89,6 +94,7 @@ actor Ahead {
         fixture=true
         paused=true
         let first=PageJob(id:book.id,index:0,scale:1,paint:true,fast:false)
+        rejectKey=first.at(5).key
         focus(book,first,revision:1){_ in}
         while attempts.isEmpty {await Task.yield()}
         focus(book,first.at(1),revision:2){_ in}
@@ -96,10 +102,17 @@ actor Ahead {
         paused=false
         await idle()
         guard attempts == [0,3,4,5,6], cached(first.key) != nil,
-              cached(first.at(4).key) == nil,cached(first.at(5).key) != nil,
+              cached(first.at(4).key) == nil,cached(first.at(5).key) == nil,
+              !completed.contains(first.at(5)),failed.contains(first.at(5)),completed.contains(first.at(6)),
+              log().contains("diskFailure p=6 "),
               log().contains("retain p=4 "), log().contains("cancel outOfRange p=3 ") else {throw Issue("priority or failure handling: "+log())}
         focus(book,first.at(4),revision:4){_ in}
         await idle()
+        guard let sample=cached(first.key) else {throw Issue("fixture missing")}
+        memory.setObject(sample,forKey:first.at(5).key as NSString)
+        focus(book,first.at(5),revision:5){_ in}
+        await idle()
+        guard !completed.contains(first.at(5)),failed.contains(first.at(5)) else {throw Issue("RAM-only counted")}
         guard attempts.count==5,log().contains("skip lowChroma") else {throw Issue("low chroma retried")}
     }
     #endif
@@ -172,7 +185,15 @@ actor Ahead {
         let elapsed=ms(start)
         let type=ram == nil ? "磁盘" : "内存"
         record("hit \(j.label) cache=\(type) readMs=\(elapsed)")
-        completed.insert(j)
+        if ram != nil && memoryOnly.contains(j) {
+            completed.remove(j)
+            failed.insert(j)
+            timing.disk="failed"
+        } else {
+            memoryOnly.remove(j)
+            failed.remove(j)
+            completed.insert(j)
+        }
         record("timing \(j.label) \(timing.log)")
         if current == j {send(.ready(image,timing.details,timing.id))}
         return true
@@ -200,7 +221,7 @@ actor Ahead {
             metrics[job]=nil
             pending.removeFirst()
             queued[job]=nil
-            record("complete cached \(job.label)")
+            if completed.contains(job) {record("complete cached \(job.label)")}
         }
         if !pumping {
             pumping=true
@@ -230,7 +251,7 @@ actor Ahead {
                 continue
             }
             if hit(j,timing) {
-                record("complete cached \(j.label)")
+                if completed.contains(j) {record("complete cached \(j.label)")}
                 status()
                 continue
             }
@@ -252,9 +273,16 @@ actor Ahead {
                 do {try save(image,j.key);timing.disk="ok"}
                 catch {timing.disk="failed";record("diskFailure \(j.label) code=\((error as NSError).code)")}
                 timing.save=now-saveStart
-                // Never discard a completed prediction when the reader moves.
-                completed.insert(j)
-                record("complete \(j.label) inferMs=\(result.1) processMs=\(elapsed) stale=\(j != current)")
+                if timing.disk=="ok" {
+                    memoryOnly.remove(j)
+                    failed.remove(j)
+                    completed.insert(j)
+                    record("complete \(j.label) inferMs=\(result.1) processMs=\(elapsed) stale=\(j != current)")
+                } else {
+                    memoryOnly.insert(j)
+                    completed.remove(j)
+                    failed.insert(j)
+                }
                 record("timing \(j.label) \(timing.log)")
                 if current == j {send(.ready(image,timing.details,timing.id))}
             } catch {
