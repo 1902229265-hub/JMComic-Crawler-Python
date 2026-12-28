@@ -1,6 +1,7 @@
 import SwiftUI
 import ZIPFoundation
 import ImageIO
+import UniformTypeIdentifiers
 
 struct Issue: LocalizedError {
     let message: String
@@ -27,6 +28,40 @@ struct Book: Identifiable, Codable {
               CGImageSourceCreateThumbnailAtIndex(source,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceThumbnailMaxPixelSize:64] as CFDictionary) != nil
         else { throw Issue("第 \(index+1) 页无法读取或尺寸过大") }
         try data.write(to:page(index),options:.atomic)
+    }
+    func imageArchive(cbz: Bool) throws -> URL {
+        guard count > 0, pendingCode == nil, missing?.isEmpty != false else {
+            throw Issue("请先补齐缺页再导出漫画")
+        }
+        let fm = FileManager.default
+        let directory = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let reserved = CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters)
+        var name = title.components(separatedBy: reserved).joined(separator: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        while name.utf8.count > 180 { name.removeLast() }
+        let url = directory.appendingPathComponent(name.isEmpty ? "PocketJM" : name)
+            .appendingPathExtension(cbz ? "cbz" : "zip")
+        try fm.createDirectory(at: directory, withIntermediateDirectories: false)
+        do {
+            let archive = try Archive(url: url, accessMode: .create)
+            for index in 0..<count {
+                try autoreleasepool {
+                    let source = page(index)
+                    guard let image = CGImageSourceCreateWithURL(source as CFURL, nil),
+                          let type = CGImageSourceGetType(image),
+                          let ext = UTType(type as String)?.preferredFilenameExtension,
+                          CGImageSourceGetStatus(image) == .statusComplete else {
+                        throw Issue("第 \(index + 1) 页缺失或无法识别，已停止导出")
+                    }
+                    let entry = String(format: "%05d", index + 1) + "." + ext
+                    try archive.addEntry(with: entry, fileURL: source, compressionMethod: .none)
+                }
+            }
+            return url
+        } catch {
+            try? fm.removeItem(at: directory)
+            throw error
+        }
     }
     func pdf() throws -> URL {
         guard pendingCode == nil else { throw Issue("请先补齐缺页再导出 PDF") }

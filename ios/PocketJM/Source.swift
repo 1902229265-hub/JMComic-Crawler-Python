@@ -78,10 +78,25 @@ enum LocalEngine {
                 let partial = try download("partial")
                 guard partial.missing == [1], partial.pendingCode == "sample",
                       fm.fileExists(atPath:partial.page(2).path) else { throw Issue("Missing gap") }
+                if let unexpected = try? partial.imageArchive(cbz: true) {
+                    try? fm.removeItem(at: unexpected.deletingLastPathComponent())
+                    throw Issue("Incomplete book exported")
+                }
                 let repaired = try download("sample")
                 guard repaired.pendingCode == nil, repaired.count == 3,
                       !fm.fileExists(atPath:partial.folder.path),
                       !fm.fileExists(atPath:folder("sample").path) else { throw Issue("Resume failed") }
+                for cbz in [true, false] {
+                    let url = try repaired.imageArchive(cbz: cbz)
+                    defer { try? fm.removeItem(at: url.deletingLastPathComponent()) }
+                    let copy = try Shelf.importFile(url)
+                    defer { try? fm.removeItem(at: copy.folder) }
+                    guard copy.count == repaired.count else { throw Issue("Archive page count") }
+                    for index in 0..<copy.count {
+                        let original = try Data(contentsOf: repaired.page(index))
+                        guard try Data(contentsOf: copy.page(index)) == original else { throw Issue("Archive page mismatch") }
+                    }
+                }
                 try? fm.removeItem(at:repaired.folder)
                 for mode:Int32 in [0,16] {
                     let b = try download("sample",mode:mode)

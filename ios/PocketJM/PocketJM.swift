@@ -31,12 +31,16 @@ struct Home: View {
     @State private var working = ""
     @State private var revision = 0
     @AppStorage("night") var night = false
-    func export(_ b:Book) {
-        working = "生成 PDF…"
+    enum ExportFormat { case pdf, zip, cbz }
+    func export(_ b:Book, format: ExportFormat = .pdf) {
+        working = format == .pdf ? "生成 PDF…" : "打包漫画原图…"
         Task {
             defer { working = "" }
             do {
-                let url = try await Task.detached { try b.pdf() }.value
+                let url = try await Task.detached {
+                    if format != .pdf { return try b.imageArchive(cbz: format == .cbz) }
+                    return try b.pdf()
+                }.value
                 file = SharedFile(url:url)
             } catch { errorText = error.localizedDescription }
         }
@@ -55,6 +59,8 @@ struct Home: View {
             }
             Spacer()
             Menu {
+                Button("导出漫画 CBZ") { export(b, format: .cbz) }
+                Button("导出原图 ZIP") { export(b, format: .zip) }
                 Button("导出 PDF") { export(b) }
                 Button("从头阅读") { UserDefaults.standard.removeObject(forKey:b.key); opened = b }
                 Button("删除",role:.destructive) { removing = b }
@@ -95,7 +101,13 @@ struct Home: View {
         }
         .fullScreenCover(item:$opened,onDismiss:{ revision += 1 }) { Reader(book:$0) }
         .sheet(isPresented:$online) { AddOnline(initial:resumeCode) { _ in books = Shelf.all() } }
-        .sheet(item:$file) { Share(url:$0.url) }
+        .sheet(item:$file) { item in
+            Share(url:item.url).onDisappear {
+                if ["zip", "cbz"].contains(item.url.pathExtension) {
+                    try? FileManager.default.removeItem(at:item.url.deletingLastPathComponent())
+                }
+            }
+        }
         .alert("提示",isPresented:Binding(get:{ !errorText.isEmpty },set:{ if !$0 { errorText = "" } })) { Button("知道了") {} } message: { Text(errorText) }
         .confirmationDialog("删除本机副本？",isPresented:Binding(get:{ removing != nil },set:{ if !$0 { removing = nil } }),titleVisibility:.visible,presenting:removing) { b in
             Button("删除",role:.destructive) {
