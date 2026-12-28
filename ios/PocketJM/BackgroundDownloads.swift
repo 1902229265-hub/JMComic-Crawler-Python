@@ -434,13 +434,38 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
             guard try Data(contentsOf: book.page(index)) == original else { throw Issue("Background image mismatch") }
         }
         guard try restore(job).id == book.id else { throw Issue("Background duplicate book") }
+        // A directory with decimal filenames exercises natural ordering and
+        // the same validation path as the Files picker, without touching real books.
+        let directory = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: directory) }
+        for index in pages.indices {
+            try fm.copyItem(at: book.page(index), to: directory.appendingPathComponent("\(index + 1).png"))
+        }
+        let folderCopy = try Shelf.importFile(directory)
+        defer { try? fm.removeItem(at: folderCopy.folder) }
+        guard folderCopy.count == book.count else { throw Issue("Directory count") }
+        for index in pages.indices {
+            guard try Data(contentsOf: folderCopy.page(index)) == Data(contentsOf: book.page(index)) else {
+                throw Issue("Directory order or bytes")
+            }
+        }
+        let beforeInvalid = Set(Shelf.all().map(\.id))
+        try Data([0]).write(to: directory.appendingPathComponent("1.png"))
+        do {
+            let invalid = try Shelf.importFile(directory)
+            try? fm.removeItem(at: invalid.folder)
+            throw Issue("Directory accepted corrupt image")
+        } catch let error as Issue where error.message != "Directory accepted corrupt image" {
+            guard Set(Shelf.all().map(\.id)) == beforeInvalid else { throw Issue("Directory published partial book") }
+        }
         for cbz in [true,false] {
             let archive = try book.imageArchive(cbz: cbz)
             defer { try? fm.removeItem(at: archive.deletingLastPathComponent()) }
             guard archive.deletingPathExtension().lastPathComponent == book.title else { throw Issue("Archive Chinese title") }
             let copy = try Shelf.importFile(archive)
             defer { try? fm.removeItem(at: copy.folder) }
-            guard copy.count == book.count else { throw Issue("Archive 12-page count") }
+            guard copy.count == book.count, copy.title == book.title else { throw Issue("Archive 12-page count or title") }
             for index in pages.indices {
                 let original = try Data(contentsOf: book.page(index))
                 guard try Data(contentsOf: copy.page(index)) == original else { throw Issue("Archive 12-page order or bytes") }

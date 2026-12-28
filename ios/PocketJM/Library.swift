@@ -2,12 +2,27 @@ import SwiftUI
 import ZIPFoundation
 import ImageIO
 import UniformTypeIdentifiers
+import CryptoKit
 
 struct Issue: LocalizedError {
     let message: String
     init(_ message: String) { self.message = message }
     var errorDescription: String? { message }
 }
+private struct ComicManifest: Codable {
+    struct Page: Codable {
+        let path: String
+        let sha256: String
+    }
+    let version: Int
+    let title: String
+    let pages: [Page]
+    static let filename = "pocketjm.json"
+    static func digest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 struct Book: Identifiable, Codable {
     let id: UUID
     let title: String
@@ -33,17 +48,21 @@ struct Book: Identifiable, Codable {
         guard count > 0, pendingCode == nil, missing?.isEmpty != false else {
             throw Issue("请先补齐缺页再导出漫画")
         }
+        guard count <= Shelf.maxPages else { throw Issue("页数超过可导入上限（2000 页）") }
         let fm = FileManager.default
-        let directory = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let directory = fm.temporaryDirectory.appendingPathComponent("PocketJM-Export", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
         let reserved = CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters)
         var name = title.components(separatedBy: reserved).joined(separator: "_")
             .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
         while name.utf8.count > 180 { name.removeLast() }
         let url = directory.appendingPathComponent(name.isEmpty ? "PocketJM" : name)
             .appendingPathExtension(cbz ? "cbz" : "zip")
-        try fm.createDirectory(at: directory, withIntermediateDirectories: false)
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         do {
             let archive = try Archive(url: url, accessMode: .create)
+            var pages: [ComicManifest.Page] = []
+            var total = 0
             for index in 0..<count {
                 try autoreleasepool {
                     let source = page(index)
@@ -53,10 +72,23 @@ struct Book: Identifiable, Codable {
                           CGImageSourceGetStatus(image) == .statusComplete else {
                         throw Issue("第 \(index + 1) 页缺失或无法识别，已停止导出")
                     }
+                    let size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                    guard size > 0, size <= Shelf.maxPage, total <= Shelf.maxTotal - size else {
+                        throw Issue("漫画超出可导入的文件大小上限")
+                    }
+                    let data = try Data(contentsOf: source, options: .mappedIfSafe)
+                    guard data.count == size else { throw Issue("导出过程中图片发生变化") }
+                    total += size
                     let entry = String(format: "%05d", index + 1) + "." + ext
                     try archive.addEntry(with: entry, fileURL: source, compressionMethod: .none)
+                    pages.append(.init(path: entry, sha256: ComicManifest.digest(data)))
                 }
             }
+            let manifest = ComicManifest(version: 1, title: title, pages: pages)
+            let manifestURL = directory.appendingPathComponent(ComicManifest.filename)
+            defer { try? fm.removeItem(at: manifestURL) }
+            try JSONEncoder().encode(manifest).write(to: manifestURL, options: .atomic)
+            try archive.addEntry(with: ComicManifest.filename, fileURL: manifestURL, compressionMethod: .none)
             return url
         } catch {
             try? fm.removeItem(at: directory)
@@ -100,34 +132,149 @@ enum Shelf {
         guard b.count > 0 else { throw Issue("没有可用页面") }
         try JSONEncoder().encode(b).write(to:b.folder.appendingPathComponent("book.json"),options:.atomic)
     }
-    static func importFile(_ url: URL) throws -> Book {
-        let scope = url.startAccessingSecurityScopedResource()
-        defer { if scope { url.stopAccessingSecurityScopedResource() } }
-        let archive = try Archive(url:url,accessMode:.read)
-        let entries = archive.filter { entry in
-            entry.type == .file && !entry.path.contains("__MACOSX") &&
-            ["webp","jpg","jpeg","png","gif","bmp","heic"].contains((entry.path as NSString).pathExtension.lowercased())
-        }.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
-        guard (1...2000).contains(entries.count) else { throw Issue("请选择包含 1 至 2000 页图片的 ZIP 或 CBZ") }
-        var b = try create(url.deletingPathExtension().lastPathComponent)
+    static let maxPages = 2000
+    static let maxPage = 32 * 1024 * 1024
+    static let maxTotal = 1024 * 1024 * 1024
+    private static let maxManifest = 1024 * 1024
+
+    private static func isImage(_ path: String) -> Bool {
+        guard !path.split(separator: "/").contains(where: { $0.hasPrefix(".") || $0 == "__MACOSX" }),
+              let type = UTType(filenameExtension: (path as NSString).pathExtension) else { return false }
+        return type.conforms(to: .image)
+    }
+    private static func safePath(_ path: String) -> Bool {
+        !path.hasPrefix("/") && !path.contains("\\") &&
+        !path.split(separator: "/", omittingEmptySubsequences: false).contains(where: { $0.isEmpty || $0 == "." || $0 == ".." })
+    }
+    private static func ordered(_ paths: [String], manifest: ComicManifest?) throws -> [String] {
+        guard (1...maxPages).contains(paths.count), Set(paths).count == paths.count,
+              paths.allSatisfy(safePath) else { throw Issue("图片数量、文件名或目录结构无效") }
+        guard let manifest else { return paths.sorted { $0.localizedStandardCompare($1) == .orderedAscending } }
+        let order = manifest.pages.map(\.path)
+        guard manifest.version == 1, !manifest.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              order.count == paths.count, Set(order) == Set(paths),
+              manifest.pages.allSatisfy({ $0.sha256.count == 64 }) else { throw Issue("漫画元数据与图片不一致") }
+        return order
+    }
+    private static func importPages(paths: [String], manifest: ComicManifest?, fallbackTitle: String,
+                                    read: (String) throws -> Data) throws -> Book {
+        let order = try ordered(paths, manifest: manifest)
+        var b = try create(manifest?.title ?? fallbackTitle)
+        var total = 0
         do {
-            var total = 0
-            for entry in entries {
+            for (index, path) in order.enumerated() {
                 try autoreleasepool {
-                    guard entry.uncompressedSize <= 33554432 else { throw Issue("单页超过 32 MB") }
-                    var data = Data()
-                    let crc = try archive.extract(entry) { chunk in
-                        total += chunk.count
-                        guard data.count+chunk.count <= 33554432, total <= 1073741824 else { throw Issue("解压尺寸超限") }
-                        data.append(chunk)
+                    let data = try read(path)
+                    guard data.count > 0, data.count <= maxPage, total <= maxTotal - data.count else {
+                        throw Issue("第 \(index + 1) 页或解压总大小超限")
                     }
-                    guard crc == entry.checksum else { throw Issue("压缩包校验失败") }
-                    try b.validateAndStore(data,at:b.count)
+                    if let manifest, ComicManifest.digest(data) != manifest.pages[index].sha256 {
+                        throw Issue("第 \(index + 1) 页完整性校验失败")
+                    }
+                    try b.validateAndStore(data, at: index)
+                    total += data.count
                     b.count += 1
                 }
             }
             try commit(b)
             return b
-        } catch { try? FileManager.default.removeItem(at:b.folder); throw error }
+        } catch {
+            try? FileManager.default.removeItem(at: b.folder)
+            throw error
+        }
+    }
+    static func importFile(_ url: URL) throws -> Book {
+        let scope = url.startAccessingSecurityScopedResource()
+        defer { if scope { url.stopAccessingSecurityScopedResource() } }
+        var coordinationError: NSError?
+        var result: Result<Book, Error>?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &coordinationError) { coordinated in
+            result = Result {
+                if try coordinated.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true {
+                    return try importDirectory(coordinated)
+                }
+                return try importArchive(coordinated)
+            }
+        }
+        if let coordinationError { throw Issue("无法访问文件："+coordinationError.localizedDescription) }
+        guard let result else { throw Issue("文件未就绪，请确认已下载到本机") }
+        return try result.get()
+    }
+    private static func importArchive(_ url: URL) throws -> Book {
+        let archive: Archive
+        do { archive = try Archive(url: url, accessMode: .read) }
+        catch { throw Issue("无法打开 ZIP / CBZ："+error.localizedDescription) }
+        var entries: [String: Entry] = [:]
+        var metadata: Entry?
+        for entry in archive {
+            if entry.path == ComicManifest.filename {
+                guard metadata == nil, entry.type == .file else { throw Issue("漫画元数据重复或无效") }
+                metadata = entry
+            } else if entry.type == .file && isImage(entry.path) {
+                guard safePath(entry.path), entries[entry.path] == nil, entries.count < maxPages else {
+                    throw Issue("压缩包目录、文件名或页数无效")
+                }
+                entries[entry.path] = entry
+            }
+        }
+        func readEntry(_ entry: Entry, limit: Int) throws -> Data {
+            guard UInt64(entry.uncompressedSize) <= UInt64(limit) else { throw Issue("压缩文件大小超限") }
+            var data = Data()
+            let crc = try archive.extract(entry) { chunk in
+                guard chunk.count <= limit - data.count else { throw Issue("解压尺寸超限") }
+                data.append(chunk)
+            }
+            guard crc == entry.checksum else { throw Issue("压缩包校验失败") }
+            return data
+        }
+        let manifest = try metadata.map { try JSONDecoder().decode(ComicManifest.self, from: readEntry($0, limit: maxManifest)) }
+        return try importPages(paths: Array(entries.keys), manifest: manifest,
+                               fallbackTitle: url.deletingPathExtension().lastPathComponent) { path in
+            guard let entry = entries[path] else { throw Issue("漫画缺页") }
+            return try readEntry(entry, limit: maxPage)
+        }
+    }
+    private static func importDirectory(_ url: URL) throws -> Book {
+        let fm = FileManager.default
+        let base = url.standardizedFileURL.path
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        var enumerationError: Error?
+        guard let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: keys,
+                                             options: [.skipsHiddenFiles], errorHandler: { _, error in
+            enumerationError = error; return false
+        }) else { throw Issue("无法读取所选目录") }
+        var files: [String: URL] = [:]
+        var metadata: URL?
+        for case let file as URL in enumerator {
+            let values = try file.resourceValues(forKeys: Set(keys))
+            if values.isSymbolicLink == true { enumerator.skipDescendants(); continue }
+            if values.isDirectory == true {
+                if file.lastPathComponent == "__MACOSX" { enumerator.skipDescendants() }
+                continue
+            }
+            guard values.isRegularFile == true, file.standardizedFileURL.path.hasPrefix(base + "/") else { continue }
+            let path = String(file.standardizedFileURL.path.dropFirst(base.count + 1))
+            if path == ComicManifest.filename { metadata = file }
+            else if isImage(path) {
+                guard safePath(path), files[path] == nil, files.count < maxPages else { throw Issue("目录文件名或页数无效") }
+                files[path] = file
+            }
+        }
+        if let enumerationError { throw enumerationError }
+        func readBounded(_ file: URL, limit: Int) throws -> Data {
+            let handle = try FileHandle(forReadingFrom: file)
+            defer { try? handle.close() }
+            var data = Data()
+            while let chunk = try handle.read(upToCount: min(65536, limit - data.count + 1)), !chunk.isEmpty {
+                guard chunk.count <= limit - data.count else { throw Issue("文件大小超限") }
+                data.append(chunk)
+            }
+            return data
+        }
+        let manifest = try metadata.map { try JSONDecoder().decode(ComicManifest.self, from: readBounded($0, limit: maxManifest)) }
+        return try importPages(paths: Array(files.keys), manifest: manifest, fallbackTitle: url.lastPathComponent) { path in
+            guard let file = files[path] else { throw Issue("漫画缺页") }
+            return try readBounded(file, limit: maxPage)
+        }
     }
 }

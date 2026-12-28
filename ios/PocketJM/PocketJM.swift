@@ -5,6 +5,14 @@ import UniformTypeIdentifiers
 struct PocketJMApp: App {
     @UIApplicationDelegateAdaptor(BackgroundAppDelegate.self) private var appDelegate
     init() {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("PocketJM-Export", isDirectory: true)
+        if let entries = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey]) {
+            for entry in entries {
+                if let date = try? entry.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                   Date().timeIntervalSince(date) > 86400 { try? fm.removeItem(at: entry) }
+            }
+        }
         #if targetEnvironment(simulator)
         LocalEngine.smoke()
         #endif
@@ -78,7 +86,7 @@ struct Home: View {
                     VStack(alignment:.leading,spacing:14) {
                         Label("Pocket JM",systemImage:"books.vertical.fill").font(.title2.bold()).foregroundStyle(.white)
                         HStack {
-                            Button("导入 ZIP / CBZ") { importing = true }.buttonStyle(.borderedProminent).tint(.orange).foregroundColor(.black)
+                            Button("导入漫画") { importing = true }.buttonStyle(.borderedProminent).tint(.orange).foregroundColor(.black)
                             Button("编号下载") { resumeCode = ""; online = true }.buttonStyle(.bordered).tint(.white).disabled(background.job != nil || background.busy)
                         }
                         Button {
@@ -94,7 +102,7 @@ struct Home: View {
                     }.padding(.vertical,10)
                 }.listRowBackground(Color(red:0.07,green:0.25,blue:0.22))
                 Section("本机书架 · \(books.count)") {
-                    if books.isEmpty { Text("从「文件」导入压缩包，保存后即可离线阅读。").foregroundStyle(.secondary) }
+                    if books.isEmpty { Text("从「文件」导入压缩包或图片目录，保存后即可离线阅读。").foregroundStyle(.secondary) }
                     ForEach(books) { b in row(b) }.id(revision)
                 }
             }.navigationTitle("我的书架")
@@ -102,7 +110,7 @@ struct Home: View {
             .disabled(!working.isEmpty)
             .overlay { if !working.isEmpty { ProgressView(working).padding(24).background(.regularMaterial,in:RoundedRectangle(cornerRadius:16)) } }
         }.preferredColorScheme(night ? .dark : nil)
-        .fileImporter(isPresented:$importing,allowedContentTypes:[.zip,UTType(filenameExtension:"cbz") ?? .data]) { result in
+        .fileImporter(isPresented:$importing,allowedContentTypes:[.zip,UTType(filenameExtension:"cbz") ?? .data,.folder]) { result in
             working = "导入中…"
             Task {
                 defer { working = "" }
@@ -118,11 +126,7 @@ struct Home: View {
         .sheet(isPresented:$catalog) { CatalogSearchView() }
         .sheet(isPresented:$online) { AddOnline(initial:resumeCode) { _ in books = Shelf.all() } }
         .sheet(item:$file) { item in
-            Share(url:item.url).onDisappear {
-                if ["zip", "cbz"].contains(item.url.pathExtension) {
-                    try? FileManager.default.removeItem(at:item.url.deletingLastPathComponent())
-                }
-            }
+            Share(url:item.url)
         }
         .alert("提示",isPresented:Binding(get:{ !errorText.isEmpty },set:{ if !$0 { errorText = "" } })) { Button("知道了") {} } message: { Text(errorText) }
         .confirmationDialog("删除本机副本？",isPresented:Binding(get:{ removing != nil },set:{ if !$0 { removing = nil } }),titleVisibility:.visible,presenting:removing) { b in
