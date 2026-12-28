@@ -152,6 +152,13 @@ enum LocalEngine {
                         status+=" timing-SAM+generator+blend"
                         guard guided.size == input.size, Painter.colorCoverage(guided)>0.01 else {throw Issue("SAM color test failed")}
                         status+=" SAM512 + fast384"
+                        var plain=cpu
+                        plain.noSAM=true
+                        let plainTiming=PageTiming()
+                        guard plain.key != cpu.key,plain.at(2).noSAM else {throw Issue("noSAM cache collision")}
+                        let plainImage=try PageAI().paint(input,cover:nil,fast:false,coreML:false,noSAM:true,timing:plainTiming)
+                        guard plainImage.size==input.size,plainTiming.sam==nil,(plainTiming.generator ?? 0)>0 else {throw Issue("512 without SAM")}
+                        status+=" noSAM512"
                         try await ColorTrace.smoke(testBook.page(0))
                         status+=" color-zip+highlight"
                         for model in [Weights.lite, .scale, .paint] {

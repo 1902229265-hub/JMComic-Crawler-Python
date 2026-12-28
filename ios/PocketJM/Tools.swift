@@ -30,6 +30,7 @@ struct ReadingTools: View {
     @Binding var paint:Bool
     @Binding var night:Bool
     @Binding var fast:Bool
+    @Binding var noSAM:Bool
     @State private var bytes:Int64 = 0
     @State private var downloadID = UUID()
     @Environment(\.dismiss) var dismiss
@@ -190,7 +191,10 @@ struct ReadingTools: View {
                     Text("实验选项，默认关闭。快速上色及精细识别分别尝试使用 Core ML，部分运算可能仍由 CPU 完成。切换后请用同一页对比推理时间和画质。").font(.caption)
                 }
                 #endif
-                ColorExportView(url:pageURL,page:pageNumber,fast:fast,coreML:coreML).id("\(pageNumber)-\(fast)-\(coreML)")
+                if !fast && paint {
+                    Toggle("精细（无 SAM）",isOn:$noSAM)
+                }
+                ColorExportView(url:pageURL,page:pageNumber,fast:fast,coreML:coreML,noSAM:!fast && noSAM).id("\(pageNumber)-\(fast)-\(coreML)-\(noSAM)")
                 Section("本次阅读诊断") {
                     Button("生成队列日志") { Task { diagnostics=await queue.log() } }
                     if !diagnostics.isEmpty { ShareLink(item:diagnostics) { Label("分享日志",systemImage:"square.and.arrow.up") } }

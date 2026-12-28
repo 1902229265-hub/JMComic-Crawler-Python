@@ -84,13 +84,14 @@ struct PageView: View {
     var active = false
     var fast = true
     var coreML=false
+    var noSAM=false
     @ObservedObject var info=RenderProgress()
     @Environment(\.scenePhase) private var phase
     @State private var rendered:UIImage?
     @State private var comparing = false
 
 
-    private var key:String { PageJob(id:book.id,index:index,scale:scale,paint:paint,fast:fast,coreML:paint && coreML).key }
+    private var key:String { PageJob(id:book.id,index:index,scale:scale,paint:paint,fast:fast,coreML:paint && coreML,noSAM:paint && !fast && noSAM).key }
     @State private var image: UIImage?
     var body: some View {
         Group {
@@ -158,6 +159,7 @@ struct Reader: View {
     @StateObject private var info = RenderProgress()
     @AppStorage("colorML170") private var coreML=false
     @AppStorage("quickAI") private var fast = true
+    @State private var noSAM=false
     @State private var tools = false
     @State private var translating = false
     @AppStorage("readerScale") private var scale = 1
@@ -167,7 +169,7 @@ struct Reader: View {
     @Environment(\.dismiss) var dismiss
     private var job:PageJob? {
         guard restored,phase == .active,!tools,!translating,(paint || scale>1),current>=0,current<book.count else {return nil}
-        return PageJob(id:book.id,index:current,scale:scale,paint:paint,fast:fast,coreML:paint && coreML)
+        return PageJob(id:book.id,index:current,scale:scale,paint:paint,fast:fast,coreML:paint && coreML,noSAM:paint && !fast && noSAM)
     }
     @MainActor private func schedule(_ next:PageJob?) {
         if let next {info.measure(next.index)} else {info.turn=nil}
@@ -206,7 +208,7 @@ struct Reader: View {
                 ScrollView {
                     LazyVStack(spacing:0) {
                         ForEach(0..<book.count,id:\.self) { i in
-                            PageView(book:book,index:i,scale:scale,paint:paint,active:current == i && !tools && !translating,fast:fast,coreML:coreML,info:info)
+                            PageView(book:book,index:i,scale:scale,paint:paint,active:current == i && !tools && !translating,fast:fast,coreML:coreML,noSAM:noSAM,info:info)
                                 .background(GeometryReader { g in
                                     Color.clear.preference(key:Offsets.self,value:[i:g.frame(in:.named("pages")).minY])
                                 }).id(i)
@@ -276,7 +278,7 @@ struct Reader: View {
         .onReceive(NotificationCenter.default.publisher(for:.NSProcessInfoPowerStateDidChange)) { _ in schedule(job) }
         .onDisappear { schedule(nil) }
         .preferredColorScheme(night ? .dark : nil).statusBarHidden(clean)
-        .sheet(isPresented:$tools) { ReadingTools(queue:info.queue,pageURL:book.page(current),pageNumber:current+1,scale:$scale,paint:$paint,night:$night,fast:$fast).presentationDetents([.fraction(0.80),.large]).presentationDragIndicator(.visible) }
+        .sheet(isPresented:$tools) { ReadingTools(queue:info.queue,pageURL:book.page(current),pageNumber:current+1,scale:$scale,paint:$paint,night:$night,fast:$fast,noSAM:$noSAM).presentationDetents([.fraction(0.80),.large]).presentationDragIndicator(.visible) }
         .sheet(isPresented:$translating) { if #available(iOS 18.0,*) { PageTranslation(url:book.page(current)) } }
     }
 }

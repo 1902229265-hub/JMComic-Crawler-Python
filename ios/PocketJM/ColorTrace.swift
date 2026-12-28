@@ -21,8 +21,8 @@ final class ColorTrace {
               let cg=CGImage(width:w,height:h,bitsPerComponent:8,bitsPerPixel:8,bytesPerRow:w,space:CGColorSpaceCreateDeviceGray(),bitmapInfo:[],provider:provider,decode:nil,shouldInterpolate:false,intent:.defaultIntent) else {throw Issue("无法生成诊断图")}
         try png(UIImage(cgImage:cg),name)
     }
-    func features(_ tensors:[Data],fast:Bool,w:Int,h:Int) throws {
-        report.append("generator=\(w)x\(h) · SAM="+(fast ? "关闭，特征全零" : "1024x1024"))
+    func features(_ tensors:[Data],fast:Bool,noSAM:Bool,w:Int,h:Int) throws {
+        report.append("generator=\(w)x\(h) · SAM="+((fast || noSAM) ? "关闭，特征全零" : "1024x1024"))
         report.append("04 是 256 通道均方根强度图，每层独立归一化，无分割蒙版或阈值。bin 为小端 Float32，CHW。03 原始值范围约 [-1,1]。")
         for (i,tensor) in tensors.enumerated() {
             let cols=(fast ? w/16 : 64)>>i, rows=(fast ? h/16 : 64)>>i
@@ -81,7 +81,7 @@ final class ColorTrace {
         report.append("07 白色=新合成后仍低于阈值，灰色=旧合成失色但已恢复，黑色=其他。最终图在超分、整页低彩度回退及 JPEG 缓存前导出。")
         try gray(loss,w,h,"07-loss")
     }
-    static func export(ai:PageAI,url:URL,page:Int,fast:Bool,coreML:Bool) throws -> URL {
+    static func export(ai:PageAI,url:URL,page:Int,fast:Bool,coreML:Bool,noSAM:Bool) throws -> URL {
         let fm=FileManager.default
         let folder=fm.temporaryDirectory.appendingPathComponent("Color-p\(page)-"+UUID().uuidString)
         let archive=folder.appendingPathExtension("zip")
@@ -95,9 +95,9 @@ final class ColorTrace {
         }
         try fm.copyItem(at:url,to:folder.appendingPathComponent("00-original."+ext))
         try trace.png(source,"01-reader")
-        trace.report=["Pocket JM 1.7.1 · page \(page) · fast=\(fast) · Core ML EP requested=\(coreML)"]
+        trace.report=["Pocket JM 1.7.2 · page \(page) · noSAM=\(noSAM) · fast=\(fast) · Core ML EP requested=\(coreML)"]
         PJResetTimer()
-        _=try ai.paint(source,cover:nil,fast:fast,coreML:coreML,trace:trace)
+        _=try ai.paint(source,cover:nil,fast:fast,coreML:coreML,noSAM:noSAM,trace:trace)
         trace.report.append("ORT Run 总耗时 \(Int(PJPredictionSeconds()*1000)) ms，绕过缓存，不含编码和保存。")
         try trace.data(Data(trace.report.joined(separator:"\n").utf8),"report.txt")
         do {try fm.zipItem(at:folder,to:archive,shouldKeepParent:false)}
@@ -111,6 +111,7 @@ struct ColorExportView:View {
     let page:Int
     let fast:Bool
     let coreML:Bool
+    let noSAM:Bool
     @State private var zip:URL?
     @State private var busy=false
     @State private var error=""
@@ -125,7 +126,7 @@ struct ColorExportView:View {
                 task=Task {
                     defer {busy=false}
                     do {
-                        let file=try await Painter.shared.diagnose(url,page:page,fast:fast,coreML:coreML)
+                        let file=try await Painter.shared.diagnose(url,page:page,fast:fast,coreML:coreML,noSAM:noSAM)
                         if Task.isCancelled {try? FileManager.default.removeItem(at:file)}
                         else {zip=file}
                     } catch {self.error=error.localizedDescription}
@@ -134,7 +135,7 @@ struct ColorExportView:View {
             if busy {ProgressView()}
             if let zip {ShareLink(item:zip) {Label("保存或分享 ZIP",systemImage:"square.and.arrow.up")}}
             if !error.isEmpty {Text(error).foregroundStyle(.red)}
-            Text("仅在本机重新上色。含原图、模型输出、SAM 特征和合成对照，快速模式的 SAM 特征全零。请先保存再关闭。").font(.caption)
+            Text("仅在本机重新上色。含原图、模型输出、SAM 特征和合成对照，快速及精细无 SAM 模式的 SAM 特征全零。请先保存再关闭。").font(.caption)
         }.onDisappear {
             task?.cancel()
             if let zip {try? FileManager.default.removeItem(at:zip)}

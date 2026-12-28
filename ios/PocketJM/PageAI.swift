@@ -29,14 +29,14 @@ final class PageAI {
         (Float(a[i])*0.299 + Float(a[i+1])*0.587 + Float(a[i+2])*0.114)/255
     }
     private func byte(_ x:Float)->UInt8 { UInt8(max(0,min(255,x*255+0.5))) }
-    func paint(_ source:UIImage,cover:URL?,fast:Bool,coreML:Bool,trace:ColorTrace?=nil,timing:PageTiming?=nil) throws -> UIImage {
+    func paint(_ source:UIImage,cover:URL?,fast:Bool,coreML:Bool,noSAM:Bool=false,trace:ColorTrace?=nil,timing:PageTiming?=nil) throws -> UIImage {
         if accelerated != coreML {
             color=nil
             sam=nil
             accelerated=coreML
         }
         try Task.checkCancellation()
-        if fast { sam=nil }
+        if fast || noSAM { sam=nil }
         if color == nil {color=try model("paint")}
         let ratio=CGFloat(384)/max(source.size.width,source.size.height)
         let w=fast ? max(128,Int(source.size.width*ratio/32+0.5)*32) : 512
@@ -51,6 +51,9 @@ final class PageAI {
         var features:[Data]
         if fast {
             features=[Data(count:256*(h/16)*(w/16)*4),Data(count:256*(h/32)*(w/32)*4)]
+        } else if noSAM {
+            // Same feature shapes as the full 512 path in PJModel.predict.
+            features=[Data(count:256*64*64*4),Data(count:256*32*32*4)]
         } else {
             if sam == nil {sam=try model("sam")}
             let input=try pixels(source,1024,1024)
@@ -71,7 +74,7 @@ final class PageAI {
         guard let result=try color?.predict(inputs,width:w,height:h).first,result.count==n*12 else {throw Issue("上色输出异常")}
         timing?.generator=PJPredictionSeconds()-genStart
         if let trace {
-            try trace.features(features,fast:fast,w:w,h:h)
+            try trace.features(features,fast:fast,noSAM:noSAM,w:w,h:h)
             try trace.data(result,"03-rgb-pred-CHW-f32le.bin")
         }
         try result.withUnsafeBytes { raw in
