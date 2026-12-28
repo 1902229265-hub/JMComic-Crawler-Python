@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import ZIPFoundation
 import Foundation
+import os
 
 extension Notification.Name {
     static let pocketDownloadCommitted = Notification.Name("app.pocketjm.download.committed")
@@ -70,13 +71,23 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     @Published private(set) var active = 0
     @Published private(set) var message = ""
     @Published private(set) var performance = ""
+    @Published private(set) var preparedCount = 0
+    @Published private(set) var preparingPage = false
+    private var pipelineAllowed = false
+    private var preparedIndices = Set<Int>()
+    private var deferredIndices = Set<Int>()
+    private var preparedBytes: Int64 = 0
+    private var preparationSeconds: Double = 0
     private var storedBytes: Int64 = 0
     private var taskIDs: [Int: Int] = [:]
     private var retryable = Set<Int>()
     private var completion: (() -> Void)?
     private var connected = false
+    private var connecting = false
+    private var completionsDuringConnect = Set<Int>()
     private var storageFailed = false
     private var automaticSaveAttempted: UUID?
+    private let logger = Logger(subsystem:"app.pocketjm.reader",category:"BackgroundDownloads")
 
     private nonisolated static let root = Shelf.root.deletingLastPathComponent().appendingPathComponent("BackgroundPages", isDirectory: true)
     private var manifest: URL { Self.root.appendingPathComponent("job.json") }
@@ -155,16 +166,20 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     func connect() {
         guard !connected else { return }
         connected = true
+        connecting = true
         if !storageFailed { busy = true }
         session.getAllTasks { tasks in
             DispatchQueue.main.async {
                 for task in tasks {
+                    guard task.state != .completed, !self.completionsDuringConnect.contains(task.taskIdentifier) else { continue }
                     if let index = self.index(task), self.job?.sizes[index] == nil,
                        self.taskIDs[index] == nil || self.taskIDs[index] == task.taskIdentifier {
                         self.taskIDs[index] = task.taskIdentifier
                         if self.job?.paused == true || self.storageFailed { task.cancel() }
                     } else { task.cancel() }
                 }
+                self.connecting = false
+                self.completionsDuringConnect.removeAll()
                 self.active = self.taskIDs.count
                 if let job = self.job, !self.storageFailed {
                     if self.active == 0 && job.sizes.count < job.pages.count {
@@ -181,11 +196,76 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     // Background URLSession transfers can finish while the UI is suspended.
     // Only restore/commit while active, and do not repeatedly auto-retry a corrupt page.
     func activate() {
-        guard UIApplication.shared.applicationState == .active, !busy, active == 0,
-              !storageFailed, let job, job.sizes.count == job.pages.count,
-              automaticSaveAttempted != job.id else { return }
-        automaticSaveAttempted = job.id
-        save { _ in }
+        guard UIApplication.shared.applicationState == .active, !busy, !preparingPage,
+              !storageFailed, let job, !job.paused else { return }
+        if active == 0 && job.sizes.count == job.pages.count {
+            guard automaticSaveAttempted != job.id else { return }
+            automaticSaveAttempted = job.id
+            save { _ in }
+        } else if active > 0 {
+            prepareAvailablePage()
+        }
+    }
+
+    // Keep only one decoder in flight. The system owns network transfers, and
+    // we never start a new decode while inactive, throttled or on low power.
+    // After a process restart, final restoration safely reuses disk checkpoints.
+    private func prepareAvailablePage() {
+        guard pipelineAllowed, !preparingPage, !busy, active > 0, !storageFailed,
+              UIApplication.shared.applicationState == .active,
+              Self.canPrepare(lowPower:ProcessInfo.processInfo.isLowPowerModeEnabled,
+                              thermal:ProcessInfo.processInfo.thermalState),
+              let job, !job.paused,
+              let index = job.sizes.keys.sorted().first(where: {
+                  !preparedIndices.contains($0) && !deferredIndices.contains($0)
+              }) else { return }
+        preparingPage = true
+        let remaining = Self.maxTotal - preparedBytes
+        let started = ProcessInfo.processInfo.systemUptime
+        Task {
+            defer {
+                preparationSeconds += ProcessInfo.processInfo.systemUptime - started
+                preparingPage = false
+                activate()
+            }
+            do {
+                let bytes = try await Task.detached(priority: .utility) {
+                    let book = Book(id: job.id, title: job.title, count: 0)
+                    try FileManager.default.createDirectory(at: book.folder, withIntermediateDirectories: true)
+                    return try Self.restorePage(job, index: index, book: book, budget: remaining)
+                }.value
+                preparedIndices.insert(index)
+                preparedBytes += bytes
+                preparedCount = preparedIndices.count
+            } catch {
+                // A single failure must not block other in-flight downloads.
+                // Final restore provides the authoritative error and retry path.
+                deferredIndices.insert(index)
+                logger.notice("Pre-restore page \(index + 1) deferred: \(error.localizedDescription, privacy: .private)")
+            }
+        }
+    }
+
+    private nonisolated static func canPrepare(lowPower: Bool, thermal: ProcessInfo.ThermalState) -> Bool {
+        !lowPower && (thermal == .nominal || thermal == .fair)
+    }
+
+    private nonisolated static func shouldRetry(paused: Bool, storageFailed: Bool, attempts: Int,
+                                                httpTransient: Bool, priorFailure: Bool, error: NSError?) -> Bool {
+        guard !paused, !storageFailed, attempts < 3 else { return false }
+        if httpTransient { return true }
+        guard !priorFailure, let error, error.domain == NSURLErrorDomain else { return false }
+        return [NSURLErrorTimedOut,NSURLErrorNetworkConnectionLost,NSURLErrorNotConnectedToInternet,
+                NSURLErrorCannotConnectToHost,NSURLErrorCannotFindHost,NSURLErrorDNSLookupFailed].contains(error.code)
+    }
+
+    private func resetPreparation(allowed: Bool) {
+        pipelineAllowed = allowed
+        preparedIndices.removeAll()
+        deferredIndices.removeAll()
+        preparedBytes = 0
+        preparedCount = 0
+        preparationSeconds = 0
     }
 
     func finishEvents(_ callback: @escaping () -> Void) {
@@ -194,6 +274,9 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     }
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        // The app delegate supplies a handler for a background wake; an
+        // ordinary foreground completion has no handler and must not be
+        // carried forward into a later, unrelated wake.
         let callback = completion
         completion = nil
         callback?()
@@ -215,7 +298,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         let id = UUID()
         let folder = Self.folder(id)
         Task {
-            defer { busy = false }
+            defer { busy = false; activate() }
             do {
                 let plan = try await Task.detached(priority: .userInitiated) {
                     let raw = PJRun(code, folder.path, -1)
@@ -229,6 +312,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 job = BackgroundJob(id: id, code: code, title: plan.title ?? "JM " + code, pages: pages, startedAt: startedAt, plannedAt: Date())
                 storedBytes = 0
                 performance = ""
+                resetPreparation(allowed: true)
                 automaticSaveAttempted = nil
                 guard persist() else { return }
                 message = "已提交给系统，可切后台或锁屏。"
@@ -238,12 +322,12 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     }
 
     func resume() {
-        guard !busy, active == 0, !storageFailed, job != nil else { return }
+        guard !busy, !preparingPage, active == 0, !storageFailed, job != nil else { return }
         guard let current = job else { return }
         busy = true
         message = "刷新章节和图片地址，请保持前台…"
         Task {
-            defer { busy = false }
+            defer { busy = false; activate() }
             do {
                 let plan = try await Task.detached(priority: .userInitiated) {
                     let raw = PJRun(current.code, Self.folder(current.id).path, -1)
@@ -296,11 +380,12 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     }
 
     func discard() {
-        guard !busy, active == 0, let job else { return }
+        guard !busy, !preparingPage, active == 0, let job else { return }
         do {
             try FileManager.default.removeItem(at: manifest)
             self.job = nil
             storedBytes = 0
+            resetPreparation(allowed: false)
             performance = ""
             try? FileManager.default.removeItem(at: Self.folder(job.id))
             if !Shelf.all().contains(where: { $0.id == job.id }) {
@@ -321,7 +406,8 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
-        guard let index = index(downloadTask), job?.sizes[index] == nil else { return }
+        guard let index = index(downloadTask), job?.sizes[index] == nil,
+              taskIDs[index] == nil || taskIDs[index] == downloadTask.taskIdentifier else { return }
         if totalBytesWritten > Self.maxPage || totalBytesExpectedToWrite > Self.maxPage {
             if job?.failures[index] != "单页超过 32 MB" {
                 job?.failures[index] = "单页超过 32 MB"
@@ -332,7 +418,8 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        guard let index = index(downloadTask), let job, job.sizes[index] == nil, !storageFailed else { return }
+        guard let index = index(downloadTask), let job, job.sizes[index] == nil, !storageFailed,
+              taskIDs[index] == nil || taskIDs[index] == downloadTask.taskIdentifier else { return }
         guard let response = downloadTask.response as? HTTPURLResponse,
               response.url?.scheme == "https", response.statusCode == 200 else {
             let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
@@ -372,10 +459,11 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                                      Double(self.job?.sizes.count ?? 0)/seconds,seconds)
             }
         } catch { self.job?.failures[index] = error.localizedDescription }
-        _ = persist()
+        if persist() { activate() }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if connecting { completionsDuringConnect.insert(task.taskIdentifier) }
         guard let index = index(task), let job else { return }
         // Ignore a stale completion if a newer retry already owns this page.
         if let current = taskIDs[index], current != task.taskIdentifier { return }
@@ -385,11 +473,9 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         // A successful transfer has already atomically persisted its size.
         // Only failed completions need to change the on-disk manifest.
         if job.sizes[index] == nil {
-            let errorCode = (error as NSError?)?.code
-            let transient = [NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet,
-                             NSURLErrorCannotConnectToHost, NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed].contains(errorCode ?? 0)
             if job.failures[index] == nil { self.job?.failures[index] = error?.localizedDescription ?? "未保存图片" }
-            if !job.paused, !storageFailed, (candidate || (transient && job.failures[index] == nil)), (job.attempts[index] ?? 0) < 3 {
+            if Self.shouldRetry(paused:job.paused,storageFailed:storageFailed,attempts:job.attempts[index] ?? 0,
+                                httpTransient:candidate,priorFailure:job.failures[index] != nil,error:error as NSError?) {
                 self.job?.attempts[index, default: 0] += 1
                 self.job?.failures.removeValue(forKey: index)
                 if persist() { enqueue(index, delayed: true) }
@@ -402,12 +488,15 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 message = "图片传输完成，回到应用后自动还原并保存到书架。"
                 activate()
             } else if !job.paused { message = "还有未完成页面，可点击续传。" }
+        } else {
+            activate()
         }
     }
 
     func save(completed: @escaping (Book) -> Void) {
-        guard !busy, active == 0, !storageFailed, let job, job.sizes.count == job.pages.count else { return }
+        guard !busy, !preparingPage, active == 0, !storageFailed, let job, job.sizes.count == job.pages.count else { return }
         busy = true
+        pipelineAllowed = false
         message = "正在还原图片并保存书架，请保持前台…"
         Task {
             defer { busy = false }
@@ -420,8 +509,8 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                     let planned = job.plannedAt ?? started
                     let network = job.transferFinishedAt?.timeIntervalSince(planned) ?? 0
                     let first = job.firstPageAt?.timeIntervalSince(started) ?? 0
-                    performance = String(format: "%d 页 · 总 %.1f 秒 · 准备 %.1f 秒 · 首张 %.1f 秒 · 传输 %.1f 秒 · 还原 %.1f 秒 · %.2f 页/秒",
-                                         book.count,total,planned.timeIntervalSince(started),first,network,restoreSeconds,Double(book.count)/total)
+                    performance = String(format: "%d 页 · 总 %.1f 秒 · 准备 %.1f 秒 · 首张 %.1f 秒 · 传输 %.1f 秒 · 提前还原 %.1f 秒 · 最终还原 %.1f 秒 · %.2f 页/秒",
+                                         book.count,total,planned.timeIntervalSince(started),first,network,preparationSeconds,restoreSeconds,Double(book.count)/total)
                     UserDefaults.standard.set(performance, forKey: "lastBackgroundSpeed")
                 }
                 // Publish before cleanup; if interrupted, restore() recognizes the committed book ID.
@@ -430,13 +519,15 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 try FileManager.default.removeItem(at: manifest)
                 self.job = nil
                 storedBytes = 0
+                resetPreparation(allowed: false)
                 try? FileManager.default.removeItem(at: Self.folder(job.id))
                 message = "已保存到书架"
             } catch let failure as RestoreFailure {
                 // Only a bad raw image is discarded; other restored/downloaded pages remain.
                 if failure.message == "图片还原失败" {
                     do {
-                        try FileManager.default.removeItem(at: Self.raw(job.id, failure.index))
+                        let raw = Self.raw(job.id, failure.index)
+                        if FileManager.default.fileExists(atPath:raw.path) { try FileManager.default.removeItem(at:raw) }
                         storedBytes -= self.job?.sizes.removeValue(forKey: failure.index) ?? 0
                         self.job?.transferFinishedAt = nil
                         self.job?.failures[failure.index] = failure.message
@@ -453,48 +544,64 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         if let existing = Shelf.all().first(where: { $0.id == job.id }) { return existing }
         var book = Book(id: job.id, title: job.title, count: 0)
         try fm.createDirectory(at: book.folder, withIntermediateDirectories: true)
-        let work = folder(job.id)
         var restoredBytes: Int64 = 0
-        for (index,page) in job.pages.enumerated() {
-            try autoreleasepool {
-                let rawFile = raw(job.id,index)
-                let rawSize = Int64(try rawFile.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0)
-                guard rawSize > 0, rawSize <= Self.maxPage else { throw RestoreFailure(index:index,message:"图片还原失败") }
-                let checkpointURL = work.appendingPathComponent("\(index).restored.json")
-                let rawStamp = try RestoreCheckpoint.Stamp.read(rawFile)
-                if let data = try? Data(contentsOf:checkpointURL),
-                   let checkpoint = try? JSONDecoder().decode(RestoreCheckpoint.self,from:data),
-                   checkpoint.raw == rawStamp,
-                   let saved = try? RestoreCheckpoint.Stamp.read(book.page(index)), saved == checkpoint.decoded,
-                   saved.size > 0, saved.size <= Self.maxPage {
-                    let validated = try Data(contentsOf:book.page(index),options:.mappedIfSafe)
-                    try book.validate(validated,at:index)
-                    guard restoredBytes <= Self.maxTotal - saved.size else { throw Issue("还原后文件大小超限") }
-                    restoredBytes += saved.size
-                    return
-                }
-                let output = work.appendingPathComponent("\(index)" + page.suffix)
-                defer { try? fm.removeItem(at: output) }
-                let reason = PJDecodeBackground(rawFile.path, output.path, page.url, page.scramble, page.decode)
-                guard reason.isEmpty else { throw RestoreFailure(index: index, message: reason) }
-                let size = Int64(try output.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
-                guard size > 0, size <= Self.maxPage, restoredBytes <= Self.maxTotal - size else { throw Issue("还原后文件大小超限") }
-                try book.validateAndMove(output, at: index)
-                let checkpoint = RestoreCheckpoint(raw:rawStamp,decoded:try RestoreCheckpoint.Stamp.read(book.page(index)))
-                // Raw inputs are immutable files owned by this job. A replacement
-                // changes the inode or modification stamp; on reuse the restored
-                // image is validated again. No stamp can publish an incomplete book.
-                try JSONEncoder().encode(checkpoint).write(to:checkpointURL,options:.atomic)
-                restoredBytes += size
-            }
+        for index in job.pages.indices {
+            restoredBytes += try restorePage(job, index: index, book: book, budget: Self.maxTotal - restoredBytes)
             book.count += 1
         }
         try Shelf.commit(book)
         return book
     }
+
+    private nonisolated static func restorePage(_ job: BackgroundJob, index: Int, book: Book, budget: Int64) throws -> Int64 {
+        try autoreleasepool {
+            let fm = FileManager.default
+            let page = job.pages[index]
+            let work = folder(job.id)
+            let rawFile = raw(job.id,index)
+            let rawSize = Int64((try? rawFile.resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0)
+            guard rawSize > 0, rawSize <= Self.maxPage else { throw RestoreFailure(index:index,message:"图片还原失败") }
+            let checkpointURL = work.appendingPathComponent("\(index).restored.json")
+            let rawStamp = try RestoreCheckpoint.Stamp.read(rawFile)
+            if let data = try? Data(contentsOf:checkpointURL),
+               let checkpoint = try? JSONDecoder().decode(RestoreCheckpoint.self,from:data),
+               checkpoint.raw == rawStamp,
+               let saved = try? RestoreCheckpoint.Stamp.read(book.page(index)), saved == checkpoint.decoded,
+               saved.size > 0, saved.size <= Self.maxPage,
+               let validated = try? Data(contentsOf:book.page(index),options:.mappedIfSafe),
+               (try? book.validate(validated,at:index)) != nil {
+                guard saved.size <= budget else { throw Issue("还原后文件大小超限") }
+                return saved.size
+            }
+            let output = work.appendingPathComponent("\(index)" + page.suffix)
+            defer { try? fm.removeItem(at: output) }
+            let reason = PJDecodeBackground(rawFile.path, output.path, page.url, page.scramble, page.decode)
+            guard reason.isEmpty else { throw RestoreFailure(index: index, message: reason) }
+            let size = Int64(try output.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+            guard size > 0, size <= Self.maxPage, size <= budget else { throw Issue("还原后文件大小超限") }
+            try book.validateAndMove(output, at: index)
+            let checkpoint = RestoreCheckpoint(raw:rawStamp,decoded:try RestoreCheckpoint.Stamp.read(book.page(index)))
+            // Raw inputs are immutable app-owned files. A replacement changes
+            // the stamp; every restored image is checked again before publication.
+            try JSONEncoder().encode(checkpoint).write(to:checkpointURL,options:.atomic)
+            return size
+        }
+    }
     #if targetEnvironment(simulator)
     nonisolated static func smokeRestore() throws {
         let fm = FileManager.default
+        let timeout = NSError(domain:NSURLErrorDomain,code:NSURLErrorTimedOut,userInfo:nil)
+        let otherDomain = NSError(domain:"fixture",code:NSURLErrorTimedOut,userInfo:nil)
+        guard shouldRetry(paused:false,storageFailed:false,attempts:1,httpTransient:false,priorFailure:false,error:timeout),
+              !shouldRetry(paused:true,storageFailed:false,attempts:1,httpTransient:true,priorFailure:true,error:nil),
+              !shouldRetry(paused:false,storageFailed:true,attempts:1,httpTransient:true,priorFailure:true,error:nil),
+              !shouldRetry(paused:false,storageFailed:false,attempts:3,httpTransient:true,priorFailure:true,error:nil),
+              !shouldRetry(paused:false,storageFailed:false,attempts:1,httpTransient:false,priorFailure:true,error:timeout),
+              !shouldRetry(paused:false,storageFailed:false,attempts:1,httpTransient:false,priorFailure:false,error:otherDomain),
+              shouldRetry(paused:false,storageFailed:false,attempts:1,httpTransient:true,priorFailure:true,error:nil),
+              canPrepare(lowPower:false,thermal:.nominal),canPrepare(lowPower:false,thermal:.fair),
+              !canPrepare(lowPower:true,thermal:.nominal), !canPrepare(lowPower:false,thermal:.serious),
+              !canPrepare(lowPower:false,thermal:.critical) else { throw Issue("Background retry/thermal policy") }
         let id = UUID()
         let jobFolder = folder(id)
         defer {
@@ -507,6 +614,10 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 headers: [:], scramble: 1, suffix: ".png", decode: false, identity: "/media/photos/1/\(index).png")
         }
         let job = BackgroundJob(id: id, code: "1", title: "后台测试（中文）", pages: pages)
+        var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(job)) as! [String:Any]
+        for key in ["startedAt","plannedAt","firstPageAt","transferFinishedAt"] { legacy.removeValue(forKey:key) }
+        let migrated = try JSONDecoder().decode(BackgroundJob.self,from:JSONSerialization.data(withJSONObject:legacy))
+        guard migrated.id == id, migrated.pages.count == pages.count, migrated.startedAt == nil else { throw Issue("Legacy job migration") }
         for index in pages.indices {
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1
@@ -516,6 +627,12 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
             }
             try data.write(to: raw(id, index))
         }
+        // Pre-restore a page out of order, as during parallel network delivery.
+        let staged = Book(id:id,title:job.title,count:0)
+        try fm.createDirectory(at:staged.folder,withIntermediateDirectories:true)
+        let earlySize = try restorePage(job,index:5,book:staged,budget:Self.maxTotal)
+        let earlyStamp = try RestoreCheckpoint.Stamp.read(staged.page(5))
+        guard earlySize > 0, !Shelf.all().contains(where: {$0.id == id}) else { throw Issue("Premature publication") }
         let last = raw(id, pages.count - 1)
         let correct = try Data(contentsOf: last)
         try Data([0]).write(to: last)
@@ -525,14 +642,27 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         } catch is RestoreFailure {
             guard !Shelf.all().contains(where: { $0.id == id }) else { throw Issue("Background published incomplete book") }
         }
+        let unfinished = Book(id:id,title:job.title,count:0)
+        let reused = try RestoreCheckpoint.Stamp.read(unfinished.page(0))
+        // Replace a restored image and one raw image after the failed attempt.
+        // Valid checkpoint 0 must be reused; pages 1/2 must be revalidated/rebuilt.
+        try Data([0]).write(to:unfinished.page(1),options:.atomic)
+        let replacement = try Data(contentsOf:raw(id,3))
+        try replacement.write(to:raw(id,2),options:.atomic)
         try correct.write(to: last)
         let book = try restore(job)
+        guard try RestoreCheckpoint.Stamp.read(book.page(5)) == earlyStamp else { throw Issue("Pre-restored page not reused") }
+        guard try RestoreCheckpoint.Stamp.read(book.page(0)) == reused else { throw Issue("Restore repeated validated checkpoint") }
         guard book.count == pages.count else { throw Issue("Background count") }
         for index in pages.indices {
             let original = try Data(contentsOf: raw(id, index))
             guard try Data(contentsOf: book.page(index)) == original else { throw Issue("Background image mismatch") }
         }
         guard try restore(job).id == book.id else { throw Issue("Background duplicate book") }
+        let pdf = try book.pdf()
+        defer { try? fm.removeItem(at:pdf.deletingLastPathComponent()) }
+        guard pdf.deletingPathExtension().lastPathComponent == book.title,
+              CGPDFDocument(pdf as CFURL)?.numberOfPages == book.count else { throw Issue("PDF title or page count") }
         // A directory with decimal filenames exercises natural ordering and
         // the same validation path as the Files picker, without touching real books.
         let directory = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -580,7 +710,24 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 for index in pages.indices {
                     guard try Data(contentsOf:extractedCopy.page(index)) == Data(contentsOf:book.page(index)) else { throw Issue("Extracted manifest order/bytes") }
                 }
-                try fm.removeItem(at:extracted.appendingPathComponent("00001.png"))
+                let first = extracted.appendingPathComponent("00001.png")
+                let second = extracted.appendingPathComponent("00002.png")
+                // A syntactically valid ZIP with a valid image replaced by
+                // another page must fail the manifest checksum, not publish.
+                try Data(contentsOf:second).write(to:first,options:.atomic)
+                let badArchive = extracted.deletingLastPathComponent().appendingPathComponent(UUID().uuidString+".zip")
+                defer { try? fm.removeItem(at:badArchive) }
+                try fm.zipItem(at:extracted,to:badArchive,shouldKeepParent:false)
+                let beforeBadZip = Set(Shelf.all().map(\.id))
+                do {
+                    let invalid = try Shelf.importFile(badArchive)
+                    try? fm.removeItem(at:invalid.folder)
+                    throw Issue("Archive checksum mismatch accepted")
+                } catch let error as Issue where error.message != "Archive checksum mismatch accepted" {
+                    guard error.message.contains("完整性校验失败"),
+                          Set(Shelf.all().map(\.id)) == beforeBadZip else { throw Issue("Archive checksum rejection or cleanup") }
+                }
+                try fm.removeItem(at:first)
                 let before = Set(Shelf.all().map(\.id))
                 do {
                     let invalid = try Shelf.importFile(extracted)
@@ -617,6 +764,10 @@ struct BackgroundJobControls: View {
                 Text(job.title).font(.headline)
                 ProgressView(value: Double(job.sizes.count), total: Double(job.pages.count))
                 Text("已接收 \(job.sizes.count) / \(job.pages.count) 页 · \(manager.active) 个系统任务")
+                if manager.preparedCount > 0 || manager.preparingPage {
+                    Text("已提前还原 \(manager.preparedCount) 页" + (manager.preparingPage ? " · 正在还原" : ""))
+                        .font(.footnote)
+                }
                 if !manager.performance.isEmpty { Text(manager.performance).font(.footnote.monospacedDigit()) }
                 if !job.failures.isEmpty {
                     Text("未完成 \(job.failures.count) 页 · \(job.failures.sorted(by: {$0.key < $1.key}).first?.value ?? "")")
@@ -625,12 +776,12 @@ struct BackgroundJobControls: View {
                 if manager.active > 0 {
                     Button("暂停并保留进度") { manager.pause() }.disabled(job.paused)
                 } else if job.sizes.count == job.pages.count {
-                    Button("还原并保存到书架") { manager.save(completed: completed) }.disabled(manager.busy)
+                    Button("还原并保存到书架") { manager.save(completed: completed) }.disabled(manager.busy || manager.preparingPage)
                 } else {
-                    Button("续传 / 重试失败页面") { manager.resume() }.disabled(manager.busy)
+                    Button("续传 / 重试失败页面") { manager.resume() }.disabled(manager.busy || manager.preparingPage)
                 }
                 if manager.active == 0 {
-                    Button("删除下载任务", role: .destructive) { confirmDiscard = true }.disabled(manager.busy)
+                    Button("删除下载任务", role: .destructive) { confirmDiscard = true }.disabled(manager.busy || manager.preparingPage)
                 }
             }
             if !manager.message.isEmpty { Text(manager.message).font(.callout).textSelection(.enabled) }

@@ -77,6 +77,7 @@ enum LocalEngine {
                 try BackgroundDownloads.smokeRestore()
                 try await CatalogSearch.smoke()
                 try await AuthorizedCatalogSmoke.run()
+                if #available(iOS 18.0,*) { try await PageTranslation.smoke() }
                 try? fm.removeItem(at:folder("sample"))
                 let partial = try download("partial")
                 guard partial.missing == [1], partial.pendingCode == "sample",

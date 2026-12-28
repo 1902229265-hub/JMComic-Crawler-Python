@@ -144,11 +144,12 @@ private struct AuthorizedOPDS {
         return local
     }
     static func parseJSON(_ data:Data) throws -> OPDSFeed {
-        guard let json = try JSONSerialization.jsonObject(with:data) as? [String:Any] else { throw Issue("无效 OPDS JSON") }
+        guard let json = try JSONSerialization.jsonObject(with:data) as? [String:Any],
+              json["publications"] is [[String:Any]] || json["navigation"] is [[String:Any]] || json["groups"] is [[String:Any]] else { throw Issue("无效 OPDS JSON") }
         func link(_ object:[String:Any], name:String = "") -> OPDSLink? {
             guard let href = object["href"] as? String, href.count <= 4096 else { return nil }
             let relations = (object["rel"] as? [String]) ?? (object["rel"] as? String).map{[$0]} ?? []
-            return OPDSLink(title:String(((object["title"] as? String) ?? name).prefix(300)),
+            return OPDSLink(title:String((name.isEmpty ? ((object["title"] as? String) ?? "") : name).prefix(300)),
                             href:href,type:(object["type"] as? String) ?? "",rel:relations)
         }
         var result = OPDSFeed()
@@ -165,7 +166,7 @@ private struct AuthorizedOPDS {
             for pub in (group["publications"] as? [[String:Any]] ?? []).prefix(200) {
                 let meta = pub["metadata"] as? [String:Any] ?? [:]
                 let localized = meta["title"] as? [String:String]
-                let name = (meta["title"] as? String) ?? localized?["zh"] ?? localized?["zh-Hans"] ?? localized?["en"] ?? "未命名"
+                let name = (meta["title"] as? String) ?? localized?["zh"] ?? localized?["zh-Hans"] ?? localized?["zh-Hant"] ?? localized?["en"] ?? "未命名"
                 if let item = (pub["links"] as? [[String:Any]] ?? []).prefix(50).compactMap({link($0,name:name)}).first(where:{$0.acquisition}),
                    result.entries.count < 200 { result.entries.append(item) }
             }
@@ -181,10 +182,12 @@ private struct AuthorizedOPDS {
         if data.first(where:{ ![9,10,13,32].contains($0) }) == 123 { return try Self.parseJSON(data) }
         return try AtomCatalogParser().parse(data)
     }
-    func download(_ url:URL) async throws -> Book {
+    func download(_ url:URL, title:String? = nil) async throws -> Book {
         let file = try await transfer(url,limit:Int64(Shelf.maxTotal))
         defer { try? FileManager.default.removeItem(at:file.deletingLastPathComponent()) }
-        return try await Task.detached { try Shelf.importFile(file) }.value
+        try Task.checkCancellation()
+        let work = Task.detached { try Shelf.importFile(file,title:title) }
+        return try await withTaskCancellationHandler(operation:{ try await work.value },onCancel:{ work.cancel() })
     }
     func searchURL(_ link: OPDSLink, keyword:String, base:URL) async throws -> URL {
         var allowed = CharacterSet.urlQueryAllowed
@@ -244,9 +247,9 @@ struct AuthorizedCatalogView: View {
             root = origin; current = url; feed = next
         }
     }
-    private func download(_ url:URL, origin:URL) {
+    private func download(_ url:URL, origin:URL, title:String? = nil) {
         execute {
-            _ = try await adapter(origin).download(url)
+            _ = try await adapter(origin).download(url,title:title)
             NotificationCenter.default.post(name:.pocketDownloadCommitted,object:nil)
             dismiss()
         }
@@ -279,6 +282,9 @@ struct AuthorizedCatalogView: View {
                                     let next = try await transport.browse(url)
                                     try Task.checkCancellation()
                                     self.current = url; feed = next
+                                    // Results have already been filtered by the
+                                    // server (aliases and semantic matches too).
+                                    keyword = ""
                                 }
                             }.disabled(keyword.isEmpty)
                         }
@@ -287,7 +293,7 @@ struct AuthorizedCatalogView: View {
                             Button {
                                 do {
                                     let url = try adapter(root).resolve(item.href,relativeTo:current)
-                                    if item.acquisition { download(url,origin:root) }
+                                    if item.acquisition { download(url,origin:root,title:item.title) }
                                     else { browse(url,origin:root) }
                                 } catch { status = error.localizedDescription }
                             } label: {

@@ -36,6 +36,7 @@ struct Book: Identifiable, Codable {
     func validate(_ data: Data, at index: Int) throws {
         guard data.count <= 33554432,
               let source = CGImageSourceCreateWithData(data as CFData,nil),
+              CGImageSourceGetStatus(source) == .statusComplete,
               let fields = CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [CFString:Any],
               let w = fields[kCGImagePropertyPixelWidth] as? Int,
               let h = fields[kCGImagePropertyPixelHeight] as? Int,
@@ -57,6 +58,13 @@ struct Book: Identifiable, Codable {
         if fm.fileExists(atPath:target.path) { try fm.removeItem(at:target) }
         try fm.moveItem(at: source, to: target)
     }
+    private var exportName: String {
+        let reserved = CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters)
+        var name = title.components(separatedBy: reserved).joined(separator: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        while name.utf8.count > 180 { name.removeLast() }
+        return name.isEmpty ? "PocketJM" : name
+    }
     func imageArchive(cbz: Bool) throws -> URL {
         guard count > 0, pendingCode == nil, missing?.isEmpty != false else {
             throw Issue("请先补齐缺页再导出漫画")
@@ -65,12 +73,7 @@ struct Book: Identifiable, Codable {
         let fm = FileManager.default
         let directory = fm.temporaryDirectory.appendingPathComponent("PocketJM-Export", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let reserved = CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters)
-        var name = title.components(separatedBy: reserved).joined(separator: "_")
-            .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
-        while name.utf8.count > 180 { name.removeLast() }
-        let url = directory.appendingPathComponent(name.isEmpty ? "PocketJM" : name)
-            .appendingPathExtension(cbz ? "cbz" : "zip")
+        let url = directory.appendingPathComponent(exportName).appendingPathExtension(cbz ? "cbz" : "zip")
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         do {
             let archive = try Archive(url: url, accessMode: .create)
@@ -91,6 +94,7 @@ struct Book: Identifiable, Codable {
                     }
                     let data = try Data(contentsOf: source, options: .mappedIfSafe)
                     guard data.count == size else { throw Issue("导出过程中图片发生变化") }
+                    try validate(data, at:index)
                     total += size
                     let entry = String(format: "%05d", index + 1) + "." + ext
                     try archive.addEntry(with: entry, fileURL: source, compressionMethod: .none)
@@ -109,22 +113,31 @@ struct Book: Identifiable, Codable {
         }
     }
     func pdf() throws -> URL {
-        guard pendingCode == nil else { throw Issue("请先补齐缺页再导出 PDF") }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("PocketJM-\(id).pdf")
-        let renderer = UIGraphicsPDFRenderer(bounds:CGRect(x:0,y:0,width:612,height:792))
-        var failed = false
-        try renderer.writePDF(to:url) { ctx in
-            for n in 0..<count {
-                autoreleasepool {
-                    guard let img = UIImage(contentsOfFile:page(n).path) else { failed = true; return }
-                    let box = CGRect(origin:.zero,size:img.size)
-                    ctx.beginPage(withBounds:box,pageInfo:[:])
-                    img.draw(in:box)
+        guard count > 0, pendingCode == nil, missing?.isEmpty != false else { throw Issue("请先补齐缺页再导出 PDF") }
+        let fm = FileManager.default
+        let directory = fm.temporaryDirectory.appendingPathComponent("PocketJM-Export",isDirectory:true)
+            .appendingPathComponent(UUID().uuidString,isDirectory:true)
+        let url = directory.appendingPathComponent(exportName).appendingPathExtension("pdf")
+        try fm.createDirectory(at:directory,withIntermediateDirectories:true)
+        do {
+            let renderer = UIGraphicsPDFRenderer(bounds:CGRect(x:0,y:0,width:612,height:792))
+            var failed = false
+            try renderer.writePDF(to:url) { ctx in
+                for n in 0..<count {
+                    autoreleasepool {
+                        guard let img = UIImage(contentsOfFile:page(n).path) else { failed = true; return }
+                        let box = CGRect(origin:.zero,size:img.size)
+                        ctx.beginPage(withBounds:box,pageInfo:[:])
+                        img.draw(in:box)
+                    }
                 }
             }
+            guard !failed, CGPDFDocument(url as CFURL)?.numberOfPages == count else { throw Issue("有页面缺失或 PDF 无法读取，已停止导出") }
+            return url
+        } catch {
+            try? fm.removeItem(at:directory)
+            throw error
         }
-        if failed { try? FileManager.default.removeItem(at:url); throw Issue("有页面缺失，请重新导入") }
-        return url
     }
 }
 enum Shelf {
@@ -176,6 +189,7 @@ enum Shelf {
         var total = 0
         do {
             for (index, path) in order.enumerated() {
+                try Task.checkCancellation()
                 try autoreleasepool {
                     let data = try read(path)
                     guard data.count > 0, data.count <= maxPage, total <= maxTotal - data.count else {
@@ -189,6 +203,7 @@ enum Shelf {
                     b.count += 1
                 }
             }
+            try Task.checkCancellation()
             try commit(b)
             return b
         } catch {
@@ -196,7 +211,7 @@ enum Shelf {
             throw error
         }
     }
-    static func importFile(_ url: URL) throws -> Book {
+    static func importFile(_ url: URL, title: String? = nil) throws -> Book {
         let scope = url.startAccessingSecurityScopedResource()
         defer { if scope { url.stopAccessingSecurityScopedResource() } }
         var coordinationError: NSError?
@@ -206,20 +221,23 @@ enum Shelf {
                 if try coordinated.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true {
                     return try importDirectory(coordinated)
                 }
-                return try importArchive(coordinated)
+                return try importArchive(coordinated, title: title)
             }
         }
         if let coordinationError { throw Issue("无法访问文件："+coordinationError.localizedDescription) }
         guard let result else { throw Issue("文件未就绪，请确认已下载到本机") }
         return try result.get()
     }
-    private static func importArchive(_ url: URL) throws -> Book {
+    private static func importArchive(_ url: URL, title: String?) throws -> Book {
         let archive: Archive
         do { archive = try Archive(url: url, accessMode: .read) }
         catch { throw Issue("无法打开 ZIP / CBZ："+error.localizedDescription) }
         var entries: [String: Entry] = [:]
         var metadata: Entry?
+        var scanned = 0
         for entry in archive {
+            scanned += 1
+            guard scanned <= 10_000, entry.path.utf8.count <= 4096 else { throw Issue("压缩包目录项过多或文件名过长") }
             if entry.path == ComicManifest.filename {
                 guard metadata == nil, entry.type == .file else { throw Issue("漫画元数据重复或无效") }
                 metadata = entry
@@ -242,7 +260,7 @@ enum Shelf {
         }
         let manifest = try metadata.map { try JSONDecoder().decode(ComicManifest.self, from: readEntry($0, limit: maxManifest)) }
         return try importPages(paths: Array(entries.keys), manifest: manifest,
-                               fallbackTitle: url.deletingPathExtension().lastPathComponent) { path in
+                               fallbackTitle: title ?? url.deletingPathExtension().lastPathComponent) { path in
             guard let entry = entries[path] else { throw Issue("漫画缺页") }
             return try readEntry(entry, limit: maxPage)
         }
@@ -258,7 +276,10 @@ enum Shelf {
         }) else { throw Issue("无法读取所选目录") }
         var files: [String: URL] = [:]
         var metadata: URL?
+        var scanned = 0
         for case let file as URL in enumerator {
+            scanned += 1
+            guard scanned <= 10_000 else { throw Issue("目录文件过多") }
             let values = try file.resourceValues(forKeys: Set(keys))
             if values.isSymbolicLink == true { enumerator.skipDescendants(); continue }
             if values.isDirectory == true {

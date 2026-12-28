@@ -287,30 +287,78 @@ struct PageTranslation: View {
             for old in sorted.dropFirst(80) { try? fm.removeItem(at:old) }
         }
     }
-    @ViewBuilder private func translatedPage(_ image:UIImage) -> some View {
+    #if targetEnvironment(simulator)
+    @MainActor static func smoke() throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+        try fm.createDirectory(at:folder,withIntermediateDirectories:true)
+        defer { try? fm.removeItem(at:folder) }
+        let source = folder.appendingPathComponent("text.png")
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let data = UIGraphicsImageRenderer(size:CGSize(width:640,height:400),format:format).pngData { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x:0,y:0,width:640,height:400))
+            ("HELLO WORLD" as NSString).draw(at:CGPoint(x:40,y:55),withAttributes:[
+                .font:UIFont.systemFont(ofSize:50,weight:.bold),.foregroundColor:UIColor.black
+            ])
+        }
+        try data.write(to:source)
+        let rows = try recognize(source,"en")
+        guard let row = rows.first(where:{$0.original.uppercased().contains("HELLO")}),
+              row.x >= 0, row.y >= 0, row.x+row.width <= 1.001,
+              row.y+row.height <= 1.001, row.y < 0.5,
+              preview(source) != nil else { throw Issue("Vision text/coordinates fixture") }
+        let english = try cache(source,"en")
+        let japanese = try cache(source,"ja")
+        defer { try? fm.removeItem(at:english); try? fm.removeItem(at:japanese) }
+        guard english != japanese else { throw Issue("Translation cache language collision") }
+        var translated = row
+        translated.translated = "你好，世界"
+        writeCache([translated],to:english)
+        let decoded = try JSONDecoder().decode([TextRegion].self,from:Data(contentsOf:english))
+        guard decoded.first?.translated == translated.translated, try Data(contentsOf:source) == data else {
+            throw Issue("Translation cache round trip or original changed")
+        }
+    }
+    #endif
+    private struct RegionOverlay: View {
+        let region: TextRegion
+        let canvas: CGSize
+        let action: () -> Void
+        private var boxWidth: CGFloat { min(canvas.width,max(42,canvas.width*CGFloat(region.width))) }
+        private var boxHeight: CGFloat { min(canvas.height,max(25,canvas.height*CGFloat(region.height))) }
+        private var fontSize: CGFloat { min(17,max(9,canvas.height*CGFloat(region.height)*0.7)) }
+        private var center: CGPoint {
+            let x = canvas.width*CGFloat(region.x+region.width/2)
+            let y = canvas.height*CGFloat(region.y+region.height/2)
+            return CGPoint(x:min(canvas.width-boxWidth/2,max(boxWidth/2,x)),
+                           y:min(canvas.height-boxHeight/2,max(boxHeight/2,y)))
+        }
+        var body: some View {
+            Button(action:action) {
+                Text(region.translated)
+                    .font(.system(size:fontSize))
+                    .foregroundStyle(Color.black)
+                    .lineLimit(3)
+                    .minimumScaleFactor(0.65)
+                    .padding(3)
+                    .frame(width:boxWidth,height:boxHeight)
+                    .background(Color.white.opacity(0.92),in:RoundedRectangle(cornerRadius:3))
+            }
+            .buttonStyle(.plain)
+            .position(center)
+            .accessibilityLabel(region.translated)
+        }
+    }
+    private func translatedPage(_ image:UIImage) -> some View {
         GeometryReader { geometry in
-            let w = geometry.size.width
-            let h = geometry.size.height
             ZStack(alignment:.topLeading) {
-                Image(uiImage:image).resizable().scaledToFit().frame(width:w,height:h)
+                Image(uiImage:image).resizable().scaledToFit()
+                    .frame(width:geometry.size.width,height:geometry.size.height)
                 ForEach(regions.indices,id:\.self) { index in
-                    let region = regions[index]
-                    if !region.translated.isEmpty {
-                        Button {
-                            selected = index
-                        } label: {
-                            Text(region.translated)
-                                .font(.system(size: min(17,max(9,h*region.height*0.7))))
-                                .foregroundStyle(Color.black)
-                                .lineLimit(3)
-                                .minimumScaleFactor(0.65)
-                                .padding(3)
-                                .frame(width:min(w,max(42,w*region.width)),height:min(h,max(25,h*region.height)))
-                                .background(Color.white.opacity(0.92),in:RoundedRectangle(cornerRadius:3))
-                        }.buttonStyle(.plain)
-                            .position(x:min(w-21,max(21,w*(region.x+region.width/2))),
-                                      y:min(h-12,max(12,h*(region.y+region.height/2))))
-                            .accessibilityLabel(region.translated)
+                    if !regions[index].translated.isEmpty {
+                        RegionOverlay(region:regions[index],canvas:geometry.size) { selected = index }
                     }
                 }
             }.clipped()
@@ -391,8 +439,10 @@ struct PageTranslation: View {
                         }
                     }
                     regions = output
-                    status = "翻译完成；竖排、手写字和文字排版可能有误。"
-                    if let cacheURL, output.allSatisfy({ !$0.translated.isEmpty }) { Self.writeCache(output,to:cacheURL) }
+                    let completed = output.filter { !$0.translated.isEmpty }.count
+                    status = completed == output.count ? "翻译完成；竖排、手写字和文字排版可能有误。"
+                        : "翻译完成 \(completed)/\(output.count) 个区域，其余保留原文。"
+                    if let cacheURL, completed == output.count { Self.writeCache(output,to:cacheURL) }
                 } catch {
                     if !Task.isCancelled && generation == token { status = "翻译未完成，请检查系统语言包。"+error.localizedDescription }
                 }

@@ -192,12 +192,13 @@ jobs:
           done
           plutil -lint Payload/PocketJM.app/Info.plist
           lipo Payload/PocketJM.app/PocketJM -verify_arch arm64
-          ditto -c -k --keepParent Payload PocketJM-unsigned.ipa
-          unzip -tq PocketJM-unsigned.ipa
-          shasum -a 256 PocketJM-unsigned.ipa
+          test "$(plutil -extract CFBundleShortVersionString raw Payload/PocketJM.app/Info.plist)" = 1.9.0
+          ditto -c -k --keepParent Payload PocketJM-1.9.0-unsigned.ipa
+          unzip -tq PocketJM-1.9.0-unsigned.ipa
+          shasum -a 256 PocketJM-1.9.0-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: PocketJM-Internal-Integration
-          path: ios/PocketJM-unsigned.ipa
+          name: PocketJM-1.9.0-Candidate
+          path: ios/PocketJM-1.9.0-unsigned.ipa
           if-no-files-found: error
           retention-days: 14
