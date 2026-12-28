@@ -39,7 +39,7 @@ jobs:
           retention-days: 1
   ipa:
     needs: models
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 55
     defaults:
       run:
@@ -52,6 +52,12 @@ jobs:
         with:
           name: Light-CC-BY-NC-SA
           path: ios/Models150
+      - name: Select Xcode 26.3
+        run: |
+          set -eo pipefail
+          sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
+          xcodebuild -version
+          xcodebuild -version -sdk iphoneos
       - name: Test automatic route selection
         run: |
           swiftc -parse-as-library -D ROUTE_TEST PocketJM/Routes.swift -o "$RUNNER_TEMP/routes"
