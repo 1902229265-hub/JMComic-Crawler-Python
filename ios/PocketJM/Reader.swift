@@ -1,5 +1,17 @@
 import SwiftUI
 import ImageIO
+import os
+
+// Book covers are immutable once published; bounded cache avoids decoding them
+// again on every shelf navigation or progress-driven view recreation.
+private enum CoverCache {
+    static let images: NSCache<NSString,UIImage> = {
+        let cache = NSCache<NSString,UIImage>()
+        cache.countLimit = 40
+        cache.totalCostLimit = 24*1024*1024
+        return cache
+    }()
+}
 
 final class RenderProgress: ObservableObject {
     @Published var text = ""
@@ -129,6 +141,12 @@ struct PageView: View {
         }.task(id:book.id) {
             let path = book.page(index)
             let size = cover ? 420 : 2950
+            let isCover = cover
+            let cacheKey = path.path as NSString
+            if isCover, let cached = CoverCache.images.object(forKey:cacheKey) {
+                image = cached
+                return
+            }
             let timed = await Task.detached(priority:.userInitiated) { () -> (UIImage?,Double) in
                 let begin=PageTiming.now
                 let params = [kCGImageSourceCreateThumbnailFromImageAlways:true,
@@ -136,7 +154,9 @@ struct PageView: View {
                               kCGImageSourceThumbnailMaxPixelSize:size] as CFDictionary
                 guard let s = CGImageSourceCreateWithURL(path as CFURL,nil),
                       let img = CGImageSourceCreateThumbnailAtIndex(s,0,params) else { return (nil,PageTiming.now-begin) }
-                return (UIImage(cgImage:img),PageTiming.now-begin)
+                let decoded = UIImage(cgImage:img)
+                if isCover { CoverCache.images.setObject(decoded,forKey:cacheKey,cost:img.bytesPerRow*img.height) }
+                return (decoded,PageTiming.now-begin)
             }.value
             if !Task.isCancelled { image = timed.0 }
             if !cover {
@@ -220,7 +240,8 @@ struct Reader: View {
                 .onTapGesture { clean.toggle() }
                 .onPreferenceChange(Offsets.self) { offsets in
                     guard restored, let i = offsets.filter({ $0.value < 115 }).keys.max() else { return }
-                    if current != i {info.markTurn(i)}
+                    guard current != i else { return }
+                    info.markTurn(i)
                     current = i
                     UserDefaults.standard.set(i,forKey:book.key)
                 }.onAppear {

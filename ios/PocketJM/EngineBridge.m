@@ -215,9 +215,10 @@ NSString *PJRun(NSString *code,NSString *directory,int mode) {
         atomic_store(&received,0);atomic_store(&pageTotal,0);atomic_store(&workerLimit,0);
         @synchronized ([NSURLSession class]) {
         if (atomic_load(&stopped)) return @"{}";
-        if (!transport || previousMode != mode) {
+        int transportMode = mode < 0 ? -1 : mode;
+        if (!transport || previousMode != transportMode) {
         [transport finishTasksAndInvalidate];
-        previousMode=mode;
+        previousMode=transportMode;
         NSURLSessionConfiguration *config=NSURLSessionConfiguration.ephemeralSessionConfiguration;
         config.HTTPMaximumConnectionsPerHost=mode>0 ? MIN(mode,16) : 10;
         config.timeoutIntervalForRequest=20;
@@ -232,7 +233,7 @@ NSString *PJRun(NSString *code,NSString *directory,int mode) {
         if (failure) return [NSString stringWithFormat:@"{\"error\":\"%@\"}",failure];
         PyGILState_STATE state=PyGILState_Ensure();
         PyObject *engine=PyImport_ImportModule("pocket");
-        PyObject *value=engine ? PyObject_CallMethod(engine,mode == -1 ? "background_plan" : "run","ssi",code.UTF8String,directory.fileSystemRepresentation,mode):NULL;
+        PyObject *value=engine ? PyObject_CallMethod(engine,mode == -2 ? "background_refresh" : mode < 0 ? "background_plan" : "run","ssi",code.UTF8String,directory.fileSystemRepresentation,mode):NULL;
         NSString *answer=@"{\"error\":\"Python 模块载入失败\"}";
         if (value && PyUnicode_Check(value)) answer=[NSString stringWithUTF8String:PyUnicode_AsUTF8(value)];
         if (PyErr_Occurred()) {

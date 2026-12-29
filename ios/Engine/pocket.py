@@ -302,6 +302,31 @@ def run(code,directory,mode=0):
 
 # Background transfer planning deliberately does not download or decode any images.
 # Keep the original foreground downloader unchanged.
+def _background_page(client, opt, image):
+    url=image.download_url
+    parts=urlsplit(url)
+    if parts.scheme!='https' or not parts.hostname or parts.username or not parts.path.startswith('/media/'):
+        raise ValueError('invalid image URL')
+    # Use the same image header hook as the foreground API client.
+    kwargs={'headers':jm.JmModuleConfig.new_html_headers()}
+    client.update_request_with_specify_domain(kwargs,parts.hostname,is_image=True)
+    forbidden={'host','content-length','accept-encoding','connection','cookie','authorization','token','tokenparam'}
+    headers={str(k):str(v) for k,v in kwargs['headers'].items() if k.lower() not in forbidden}
+    suffix=Path(opt.decide_image_filepath(image,ensure_exists=False)).suffix.lower()
+    if suffix not in ('.jpg','.jpeg','.webp','.png','.gif','.bmp','.heic'):
+        raise ValueError('unsupported suffix')
+    return {'url':url,'headers':headers,'scramble':int(image.scramble_id),
+            'suffix':suffix,'decode':bool(opt.decide_download_image_decode(image)),
+            'identity':parts.path}
+
+
+def _chapter_identity(identity):
+    parts=identity.split('/')
+    if len(parts)<5 or parts[:3]!=['','media','photos'] or not parts[3].isdigit():
+        raise ValueError('unknown chapter identity')
+    return parts[3]
+
+
 def background_plan(code, directory, mode):
     global window,total,routes
     blocked.clear()
@@ -320,32 +345,96 @@ def background_plan(code, directory, mode):
         client=opt.build_jm_client()
         album=client.get_album_detail(code)
         pages=[]
-        for photo in album:
+        chunks=Path(directory)/'plan-parts'
+        streaming=mode==-3
+        saved_by_chapter={}
+        saved_order=[]
+        if streaming:
+            chunks.mkdir(parents=True,exist_ok=True)
+            prefix=Path(directory)/'plan-prefix.json'
+            if prefix.exists():
+                if not 0<prefix.stat().st_size<=4*1024*1024: raise ValueError('bad saved prefix')
+                saved=json.loads(prefix.read_text())['pages']
+                if not 1<=len(saved)<=2000: raise ValueError('bad saved prefix count')
+                for item in saved:
+                    chapter=_chapter_identity(item['identity'])
+                    if chapter not in saved_by_chapter: saved_order.append(chapter)
+                    elif saved_order[-1]!=chapter: raise ValueError('noncontiguous chapter')
+                    saved_by_chapter.setdefault(chapter,[]).append(item)
+        for chapter_index,photo in enumerate(album):
+            start=len(pages)
             if blocked.is_set() or _pocket.cancelled():raise RuntimeError('stopped')
-            client.check_photo(photo)
-            if not len(photo):raise ValueError('empty chapter')
-            for image in photo:
-                if blocked.is_set() or _pocket.cancelled():raise RuntimeError('stopped')
-                url=image.download_url
-                parts=urlsplit(url)
-                if parts.scheme!='https' or not parts.hostname or parts.username or not parts.path.startswith('/media/'):
-                    raise ValueError('invalid image URL')
-                # Use the same image header hook as the foreground API client.
-                kwargs={'headers':jm.JmModuleConfig.new_html_headers()}
-                client.update_request_with_specify_domain(kwargs,parts.hostname,is_image=True)
-                forbidden={'host','content-length','accept-encoding','connection','cookie','authorization','token','tokenparam'}
-                headers={str(k):str(v) for k,v in kwargs['headers'].items() if k.lower() not in forbidden}
-                suffix=Path(opt.decide_image_filepath(image,ensure_exists=False)).suffix.lower()
-                if suffix not in ('.jpg','.jpeg','.webp','.png','.gif','.bmp','.heic'):
-                    raise ValueError('unsupported suffix')
-                pages.append({'url':url,'headers':headers,'scramble':int(image.scramble_id),
-                              'suffix':suffix,'decode':bool(opt.decide_download_image_decode(image)),
-                              'identity':parts.path})
-                if len(pages)>2000:raise ValueError('too many pages')
-        if not pages:raise ValueError('empty work')
+            if chapter_index<len(saved_order):
+                chapter=str(photo.photo_id)
+                if chapter!=saved_order[chapter_index]: raise ValueError('chapter order changed')
+                pages.extend(saved_by_chapter[chapter])
+            else:
+                client.check_photo(photo)
+                if not len(photo):raise ValueError('empty chapter')
+                for image in photo:
+                    if blocked.is_set() or _pocket.cancelled():raise RuntimeError('stopped')
+                    pages.append(_background_page(client,opt,image))
+                    if len(pages)>2000:raise ValueError('too many pages')
+            if len(pages)>2000:raise ValueError('too many pages')
+            if streaming:
+                chunk=chunks/f'{chapter_index}.json'
+                temporary=chunk.with_suffix('.tmp')
+                temporary.write_text(json.dumps({'title':str(album.name)[:100],'pages':pages[start:]}))
+                temporary.replace(chunk)
+        if not pages or len(pages)<sum(map(len,saved_by_chapter.values())):raise ValueError('empty or shortened work')
         return json.dumps({'title':str(album.name)[:100],'pages':pages})
     except Exception:
         return json.dumps({'error':(errors[-1] if errors else '无法准备完整章节列表')+'。请在前台重试。'})
+
+
+def background_refresh(code, directory, mode):
+    """Refresh only confirmed stale addresses; verify the whole affected chapter layout."""
+    global window,total,routes
+    blocked.clear()
+    errors.clear()
+    total=0
+    window=Window(0)
+    routes=None
+    try:
+        if not (code.isascii() and code.isdigit() and 1<=len(code)<=9 and not code.startswith('0')):
+            raise ValueError('bad id')
+        request_path=Path(directory)/'refresh-request.json'
+        if not 0<request_path.stat().st_size<=4*1024*1024: raise ValueError('bad refresh request')
+        request=json.loads(request_path.read_text())
+        targets=set(request['targets'])
+        expected=request['pages']
+        if not targets or not 1<=len(expected)<=2000: raise ValueError('bad refresh count')
+        by_chapter={}
+        for item in expected:
+            by_chapter.setdefault(_chapter_identity(item['identity']),[]).append(item)
+        chapters={_chapter_identity(identity) for identity in targets}
+        if not chapters<=set(by_chapter): raise ValueError('unknown target')
+        order_api()
+        opt=jm.JmOption.construct({'log':False,
+          'dir_rule':{'base_dir':str(Path(directory).resolve()),'rule':'Bd / Pid'},
+          'client':{'impl':'api','postman':{'type':'apple'},'retry_times':1},
+          'download':{'cache':True}})
+        client=opt.build_jm_client()
+        album=client.get_album_detail(code)
+        updated={}
+        for photo in album:
+            if blocked.is_set() or _pocket.cancelled(): raise RuntimeError('stopped')
+            chapter=str(photo.photo_id)
+            if chapter not in chapters: continue
+            client.check_photo(photo)
+            fresh=[_background_page(client,opt,image) for image in photo]
+            before=by_chapter[chapter]
+            keys=('identity','scramble','suffix','decode')
+            if len(fresh)!=len(before) or any(tuple(a[k] for k in keys)!=tuple(b[k] for k in keys) for a,b in zip(fresh,before)):
+                raise ValueError('chapter layout changed')
+            for item in fresh:
+                if item['identity'] in targets:
+                    updated[item['identity']]=item
+        if set(updated)!=targets: raise ValueError('missing chapter or target')
+        return json.dumps({'pages':list(updated.values())})
+    except Exception:
+        return json.dumps({'error':(errors[-1] if errors else '无法安全刷新指定章节，原始任务已保留')+'。请检查作品状态后重试。'})
+
 
 def background_decode(raw_path, output_path, url, scramble, decode):
     """Use the existing restore implementation on a completed local transfer."""

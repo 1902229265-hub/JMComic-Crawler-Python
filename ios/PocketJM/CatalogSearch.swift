@@ -1,5 +1,6 @@
 import SwiftUI
 import Foundation
+import os
 
 enum CatalogSource: String, CaseIterable, Identifiable, Sendable {
     case mangaDex, aniList
@@ -86,7 +87,7 @@ enum CatalogTransport {
         return req
     }
 
-    static func read(_ req: URLRequest) async throws -> Data {
+    private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
@@ -96,8 +97,14 @@ enum CatalogTransport {
         config.timeoutIntervalForRequest = 12
         config.timeoutIntervalForResource = 15
         config.httpMaximumConnectionsPerHost = 1
-        let session = URLSession(configuration:config,delegate:NoRedirect(),delegateQueue:nil)
-        defer { session.invalidateAndCancel() }
+        return URLSession(configuration:config,delegate:NoRedirect(),delegateQueue:nil)
+    }()
+    static func read(_ req: URLRequest) async throws -> Data {
+        let began = ProcessInfo.processInfo.systemUptime
+        defer {
+            let elapsed = (ProcessInfo.processInfo.systemUptime-began)*1000
+            Logger(subsystem:"app.pocketjm.reader",category:"Performance").info("catalogRequest ms=\(elapsed)")
+        }
         let (bytes,response) = try await session.bytes(for:req)
         guard let http = response as? HTTPURLResponse else { throw Issue("来源响应无效") }
         if http.statusCode == 429 { throw Issue("来源请求频率受限，请稍后重试") }

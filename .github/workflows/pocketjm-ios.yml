@@ -1,7 +1,7 @@
 name: Pocket JM iOS
 on:
   push:
-    branches: [pocketjm-ios-integrated-rework]
+    branches: [pocketjm-ios-performance-stability]
     paths: ["ios/**", ".github/workflows/pocketjm-ios.yml"]
   workflow_dispatch:
 permissions:
@@ -22,6 +22,7 @@ jobs:
           python -m unittest discover -s ios/tests -v
           node --test ios/tests/catalog_adapters.test.mjs
           python ios/tests/benchmark_download_io.py
+          python ios/tests/benchmark_manifest.py
       - run: |
           python -m pip install --only-binary=:all: numpy==2.3.5 onnx==1.20.1
           mkdir weights
@@ -192,13 +193,13 @@ jobs:
           done
           plutil -lint Payload/PocketJM.app/Info.plist
           lipo Payload/PocketJM.app/PocketJM -verify_arch arm64
-          test "$(plutil -extract CFBundleShortVersionString raw Payload/PocketJM.app/Info.plist)" = 1.9.0
-          ditto -c -k --keepParent Payload PocketJM-1.9.0-unsigned.ipa
-          unzip -tq PocketJM-1.9.0-unsigned.ipa
-          shasum -a 256 PocketJM-1.9.0-unsigned.ipa
+          test "$(plutil -extract CFBundleShortVersionString raw Payload/PocketJM.app/Info.plist)" = 1.10.0
+          ditto -c -k --keepParent Payload PocketJM-1.10.0-unsigned.ipa
+          unzip -tq PocketJM-1.10.0-unsigned.ipa
+          shasum -a 256 PocketJM-1.10.0-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: PocketJM-1.9.0-Candidate
-          path: ios/PocketJM-1.9.0-unsigned.ipa
+          name: PocketJM-1.10.0-Candidate
+          path: ios/PocketJM-1.10.0-unsigned.ipa
           if-no-files-found: error
           retention-days: 14

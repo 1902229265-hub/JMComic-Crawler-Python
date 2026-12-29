@@ -3,6 +3,7 @@ import ZIPFoundation
 import ImageIO
 import UniformTypeIdentifiers
 import CryptoKit
+import UIKit
 
 struct Issue: LocalizedError {
     let message: String
@@ -30,6 +31,7 @@ struct Book: Identifiable, Codable {
     var pendingCode:String? = nil
     var missing:[Int]? = nil
     var warning:String? = nil
+    var contentDigest:String? = nil
     var folder: URL { Shelf.root.appendingPathComponent(id.uuidString) }
     var key: String { "page." + id.uuidString }
     func page(_ n: Int) -> URL { folder.appendingPathComponent(String(n)) }
@@ -162,6 +164,7 @@ enum Shelf {
     static let maxPage = 32 * 1024 * 1024
     static let maxTotal = 1024 * 1024 * 1024
     private static let maxManifest = 1024 * 1024
+    private static let importLock = NSLock()
 
     private static func isImage(_ path: String) -> Bool {
         guard !path.split(separator: "/").contains(where: { $0.hasPrefix(".") || $0 == "__MACOSX" }),
@@ -183,10 +186,11 @@ enum Shelf {
         return order
     }
     private static func importPages(paths: [String], manifest: ComicManifest?, fallbackTitle: String,
-                                    read: (String) throws -> Data) throws -> Book {
+                                    allowDuplicate: Bool, read: (String) throws -> Data) throws -> Book {
         let order = try ordered(paths, manifest: manifest)
         var b = try create(manifest?.title ?? fallbackTitle)
         var total = 0
+        var hashes = SHA256()
         do {
             for (index, path) in order.enumerated() {
                 try Task.checkCancellation()
@@ -195,12 +199,23 @@ enum Shelf {
                     guard data.count > 0, data.count <= maxPage, total <= maxTotal - data.count else {
                         throw Issue("第 \(index + 1) 页或解压总大小超限")
                     }
-                    if let manifest, ComicManifest.digest(data) != manifest.pages[index].sha256 {
+                    let hash = ComicManifest.digest(data)
+                    if let manifest, hash != manifest.pages[index].sha256 {
                         throw Issue("第 \(index + 1) 页完整性校验失败")
                     }
+                    hashes.update(data: Data(hash.utf8))
                     try b.validateAndStore(data, at: index)
                     total += data.count
                     b.count += 1
+                }
+            }
+            try Task.checkCancellation()
+            b.contentDigest = hashes.finalize().map { String(format:"%02x",$0) }.joined()
+            if !allowDuplicate {
+                for existing in all() where existing.count == b.count && existing.id != b.id && existing.pendingCode == nil && existing.missing?.isEmpty != false {
+                    try Task.checkCancellation()
+                    let digest = existing.contentDigest ?? (try? digestOfBook(existing))
+                    if digest == b.contentDigest { throw Issue("书架已有相同漫画，未重复导入或覆盖") }
                 }
             }
             try Task.checkCancellation()
@@ -211,7 +226,24 @@ enum Shelf {
             throw error
         }
     }
-    static func importFile(_ url: URL, title: String? = nil) throws -> Book {
+    private static func digestOfBook(_ book: Book) throws -> String {
+        var hashes = SHA256()
+        for index in 0..<book.count {
+            try Task.checkCancellation()
+            try autoreleasepool {
+                let file = book.page(index)
+                let size = try file.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
+                guard size > 0, size <= maxPage else { throw Issue("原有漫画页面无效") }
+                let data = try Data(contentsOf:file,options:.mappedIfSafe)
+                hashes.update(data:Data(ComicManifest.digest(data).utf8))
+            }
+        }
+        return hashes.finalize().map { String(format:"%02x",$0) }.joined()
+    }
+    static func importFile(_ url: URL, title: String? = nil, allowDuplicate: Bool = false) throws -> Book {
+        importLock.lock()
+        defer { importLock.unlock() }
+        try Task.checkCancellation()
         let scope = url.startAccessingSecurityScopedResource()
         defer { if scope { url.stopAccessingSecurityScopedResource() } }
         var coordinationError: NSError?
@@ -219,16 +251,25 @@ enum Shelf {
         NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &coordinationError) { coordinated in
             result = Result {
                 if try coordinated.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true {
-                    return try importDirectory(coordinated)
+                    return try importDirectory(coordinated, allowDuplicate:allowDuplicate)
                 }
-                return try importArchive(coordinated, title: title)
+                let ext = coordinated.pathExtension.lowercased()
+                if ext == "pdf" { return try importPDF(coordinated, title:title, allowDuplicate:allowDuplicate) }
+                if !["zip","cbz"].contains(ext) {
+                    let handle = try FileHandle(forReadingFrom:coordinated)
+                    defer { try? handle.close() }
+                    let prefix = try handle.read(upToCount:5) ?? Data()
+                    if prefix == Data("%PDF-".utf8) { return try importPDF(coordinated,title:title,allowDuplicate:allowDuplicate) }
+                    guard prefix.starts(with:[UInt8(0x50),0x4b,0x03,0x04]) else { throw Issue("不支持此文件格式，请选择 ZIP、CBZ、PDF 或图片文件夹") }
+                }
+                return try importArchive(coordinated, title: title, allowDuplicate:allowDuplicate)
             }
         }
         if let coordinationError { throw Issue("无法访问文件："+coordinationError.localizedDescription) }
         guard let result else { throw Issue("文件未就绪，请确认已下载到本机") }
         return try result.get()
     }
-    private static func importArchive(_ url: URL, title: String?) throws -> Book {
+    private static func importArchive(_ url: URL, title: String?, allowDuplicate: Bool) throws -> Book {
         let archive: Archive
         do { archive = try Archive(url: url, accessMode: .read) }
         catch { throw Issue("无法打开 ZIP / CBZ："+error.localizedDescription) }
@@ -260,12 +301,44 @@ enum Shelf {
         }
         let manifest = try metadata.map { try JSONDecoder().decode(ComicManifest.self, from: readEntry($0, limit: maxManifest)) }
         return try importPages(paths: Array(entries.keys), manifest: manifest,
-                               fallbackTitle: title ?? url.deletingPathExtension().lastPathComponent) { path in
+                               fallbackTitle: title ?? url.deletingPathExtension().lastPathComponent, allowDuplicate:allowDuplicate) { path in
             guard let entry = entries[path] else { throw Issue("漫画缺页") }
             return try readEntry(entry, limit: maxPage)
         }
     }
-    private static func importDirectory(_ url: URL) throws -> Book {
+    private static func importPDF(_ url:URL, title:String?, allowDuplicate:Bool) throws -> Book {
+        guard let document = CGPDFDocument(url as CFURL), document.isUnlocked,
+              (1...maxPages).contains(document.numberOfPages) else {
+            throw Issue("PDF 无法读取、受密码保护或页数超限")
+        }
+        let paths = (1...document.numberOfPages).map { String(format:"%05d.jpg",$0) }
+        return try importPages(paths:paths,manifest:nil,
+                               fallbackTitle:title ?? url.deletingPathExtension().lastPathComponent,
+                               allowDuplicate:allowDuplicate) { path in
+            guard let index = Int(path.prefix(5)), let page = document.page(at:index) else { throw Issue("PDF 缺页") }
+            let box = page.getBoxRect(.mediaBox)
+            guard box.width.isFinite, box.height.isFinite, box.width > 0, box.height > 0 else { throw Issue("PDF 页面尺寸无效") }
+            let rotated = abs(page.rotationAngle) % 180 != 0
+            let width = rotated ? box.height : box.width
+            let height = rotated ? box.width : box.height
+            let scale = min(2,2400 / max(width,height))
+            let size = CGSize(width:max(1,ceil(width*scale)),height:max(1,ceil(height*scale)))
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = true
+            return UIGraphicsImageRenderer(size:size,format:format).jpegData(withCompressionQuality:0.92) { renderer in
+                let ctx = renderer.cgContext
+                let rect = CGRect(origin:.zero,size:size)
+                ctx.setFillColor(UIColor.white.cgColor)
+                ctx.fill(rect)
+                ctx.translateBy(x:0,y:size.height)
+                ctx.scaleBy(x:1,y:-1)
+                ctx.concatenate(page.getDrawingTransform(.mediaBox,rect:rect,rotate:0,preserveAspectRatio:true))
+                ctx.drawPDFPage(page)
+            }
+        }
+    }
+    private static func importDirectory(_ url: URL, allowDuplicate: Bool) throws -> Book {
         let fm = FileManager.default
         let base = url.standardizedFileURL.path
         let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
@@ -306,7 +379,7 @@ enum Shelf {
             return data
         }
         let manifest = try metadata.map { try JSONDecoder().decode(ComicManifest.self, from: readBounded($0, limit: maxManifest)) }
-        return try importPages(paths: Array(files.keys), manifest: manifest, fallbackTitle: url.lastPathComponent) { path in
+        return try importPages(paths: Array(files.keys), manifest: manifest, fallbackTitle: url.lastPathComponent, allowDuplicate:allowDuplicate) { path in
             guard let file = files[path] else { throw Issue("漫画缺页") }
             return try readBounded(file, limit: maxPage)
         }

@@ -112,6 +112,54 @@ class BackgroundPlanTests(unittest.TestCase):
         bad = page(1,1)
         bad.download_url = bad.download_url.replace("https:", "http:")
         self.assertIn("error", self.plan([[bad]]))
+    def test_selective_refresh_of_1964_pages(self):
+        class Chapter(list):
+            def __init__(self, ident, n):
+                super().__init__(page(ident,i) for i in range(1,n+1))
+                self.photo_id = str(ident)
+        chapters=[Chapter(i,100 if i<20 else 64) for i in range(1,21)]
+        all_pages=self.plan(chapters)['pages']
+        self.assertEqual(len(all_pages),1964)
+        targets=[x['identity'] for x in all_pages[-119:]]
+        (self.root/'refresh-request.json').write_text(json.dumps({'pages':all_pages,'targets':targets}))
+        Option.client=Client(chapters)
+        result=json.loads(self.pocket.background_refresh('123',str(self.root),-2))
+        self.assertEqual(set(x['identity'] for x in result['pages']),set(targets))
+        self.assertEqual([x.photo_id for x in Option.client.checked],['19','20'])
+    def test_selective_refresh_rejects_changed_layout(self):
+        class Chapter(list):
+            photo_id='1'
+        old=Chapter([page(1,1),page(1,2)])
+        expected=self.plan([old])['pages']
+        (self.root/'refresh-request.json').write_text(json.dumps({'pages':expected,'targets':[expected[-1]['identity']]}))
+        Option.client=Client([Chapter([page(1,2),page(1,1)])])
+        self.assertIn('error',json.loads(self.pocket.background_refresh('123',str(self.root),-2)))
+    def test_streamed_chapters_and_incremental_resume(self):
+        class Chapter(list):
+            def __init__(self, ident,n):
+                super().__init__(page(ident,i) for i in range(n))
+                self.photo_id=str(ident)
+        chapters=[Chapter(1,2),Chapter(2,3),Chapter(3,4)]
+        Option.client=Client(chapters)
+        result=json.loads(self.pocket.background_plan('123',str(self.root),-3))
+        self.assertEqual(len(result['pages']),9)
+        parts=self.root/'plan-parts'
+        prefix=json.loads((parts/'0.json').read_text())
+        self.assertEqual(prefix['pages'],result['pages'][:2])
+        self.assertEqual(json.loads((parts/'1.json').read_text())['pages'],result['pages'][2:5])
+        (self.root/'plan-prefix.json').write_text(json.dumps(prefix))
+        Option.client=Client(chapters)
+        resumed=json.loads(self.pocket.background_plan('123',str(self.root),-3))
+        self.assertEqual(resumed,result)
+        self.assertEqual(Option.client.checked,chapters[1:])
+        Option.client=Client([chapters[1],chapters[0],chapters[2]])
+        self.assertIn('error',json.loads(self.pocket.background_plan('123',str(self.root),-3)))
+    def test_streaming_failure_keeps_valid_prefix(self):
+        Option.client=Client([[page(1,1)],[]])
+        result=json.loads(self.pocket.background_plan('123',str(self.root),-3))
+        self.assertIn('error',result)
+        self.assertEqual(len(json.loads((self.root/'plan-parts'/'0.json').read_text())['pages']),1)
+        self.assertFalse((self.root/'plan-parts'/'1.json').exists())
     def test_cancel_planning(self):
         self.native.cancelled = lambda: True
         self.assertIn("error", self.plan([[page(1,1)]]))

@@ -1,10 +1,12 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import os
 
 @main
 struct PocketJMApp: App {
     @UIApplicationDelegateAdaptor(BackgroundAppDelegate.self) private var appDelegate
     init() {
+        Task.detached(priority:.utility) {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("PocketJM-Export", isDirectory: true)
         if let entries = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey]) {
@@ -12,6 +14,7 @@ struct PocketJMApp: App {
                 if let date = try? entry.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
                    Date().timeIntervalSince(date) > 86400 { try? fm.removeItem(at: entry) }
             }
+        }
         }
         #if targetEnvironment(simulator)
         LocalEngine.smoke()
@@ -32,17 +35,33 @@ struct Home: View {
     @ObservedObject private var background = BackgroundDownloads.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var catalog = false
-    @State private var books = Shelf.all()
+    @State private var books:[Book] = []
+    @State private var shelfRevision = 0
     @State private var opened: Book?
     @State private var removing: Book?
     @State private var file: SharedFile?
     @State private var importing = false
+    @State private var importingFolder = false
+    @State private var importTask: Task<Book,Error>?
     @State private var resumeCode = ""
     @State private var online = false
     @State private var errorText = ""
     @State private var working = ""
     @State private var revision = 0
     @AppStorage("night") var night = false
+    private func reloadBooks() {
+        shelfRevision += 1
+        let expected = shelfRevision
+        Task {
+            let started = ProcessInfo.processInfo.systemUptime
+            let result = await Task.detached(priority:.utility) { Shelf.all() }.value
+            if expected == shelfRevision {
+                books = result
+                let ms = (ProcessInfo.processInfo.systemUptime-started)*1000
+                Logger(subsystem:"app.pocketjm.reader",category:"Performance").info("shelfLoad books=\(result.count) ms=\(ms)")
+            }
+        }
+    }
     enum ExportFormat { case pdf, zip, cbz }
     func export(_ b:Book, format: ExportFormat = .pdf) {
         working = format == .pdf ? "生成 PDF…" : "打包漫画原图…"
@@ -86,11 +105,15 @@ struct Home: View {
                     VStack(alignment:.leading,spacing:14) {
                         Label("Pocket JM",systemImage:"books.vertical.fill").font(.title2.bold()).foregroundStyle(.white)
                         HStack {
-                            Button("导入漫画") { importing = true }.buttonStyle(.borderedProminent).tint(.orange).foregroundColor(.black)
+                            Menu {
+                                Button("ZIP / CBZ / PDF 文件") { importingFolder = false; importing = true }
+                                Button("已解压图片文件夹") { importingFolder = true; importing = true }
+                            } label: { Label("导入漫画",systemImage:"square.and.arrow.down") }
+                                .buttonStyle(.borderedProminent).tint(.orange).foregroundColor(.black)
                             Button {
                                 resumeCode = ""; online = true
                             } label: {
-                                Text(background.job == nil ? "编号下载" : "下载 · \(background.job?.sizes.count ?? 0)/\(background.job?.pages.count ?? 0)")
+                                Text(background.job == nil ? "编号下载" : (background.job?.planComplete == false ? "下载 · 已接收 \(background.job?.sizes.count ?? 0) 页" : "下载 · \(background.job?.sizes.count ?? 0)/\(background.job?.pages.count ?? 0)"))
                             }.buttonStyle(.bordered).tint(.white)
                         }
                         Button {
@@ -101,47 +124,64 @@ struct Home: View {
                     }.padding(.vertical,10)
                 }.listRowBackground(Color(red:0.07,green:0.25,blue:0.22))
                 Section("本机书架 · \(books.count)") {
-                    if books.isEmpty { Text("从「文件」导入压缩包或图片目录，保存后即可离线阅读。").foregroundStyle(.secondary) }
+                    if books.isEmpty { Text("从「文件」导入ZIP、CBZ、PDF 或图片目录，保存后即可离线阅读。").foregroundStyle(.secondary) }
                     ForEach(books) { b in row(b) }.id(revision)
                 }
             }.navigationTitle("我的书架")
             .toolbar { Button { night.toggle() } label: { Image(systemName:night ? "sun.max":"moon") } }
             .disabled(!working.isEmpty)
-            .overlay { if !working.isEmpty { ProgressView(working).padding(24).background(.regularMaterial,in:RoundedRectangle(cornerRadius:16)) } }
+            .overlay {
+                if !working.isEmpty {
+                    VStack(spacing:12) {
+                        ProgressView(working)
+                        if let importTask { Button("取消导入") { importTask.cancel() } }
+                    }.padding(24).background(.regularMaterial,in:RoundedRectangle(cornerRadius:16))
+                }
+            }
         }.preferredColorScheme(night ? .dark : nil)
-        .fileImporter(isPresented:$importing,allowedContentTypes:[.zip,UTType(filenameExtension:"cbz") ?? .data,.folder]) { result in
+        .fileImporter(isPresented:$importing,allowedContentTypes:importingFolder ? [.folder] : [.data,.zip,.pdf,UTType(filenameExtension:"cbz") ?? .data]) { result in
             working = "导入中…"
             Task {
-                defer { working = "" }
+                defer { working = ""; importTask = nil }
                 do {
                     let url = try result.get()
-                    let b = try await Task.detached { try Shelf.importFile(url) }.value
-                    books.insert(b,at:0)
-                } catch { errorText = error.localizedDescription }
+                    let task = Task.detached(priority:.userInitiated) { try Shelf.importFile(url) }
+                    importTask = task
+                    _ = try await task.value
+                    reloadBooks()
+                } catch is CancellationError {} catch { errorText = error.localizedDescription }
             }
         }
         .fullScreenCover(item:$opened,onDismiss:{ revision += 1 }) { Reader(book:$0) }
         .onChange(of: scenePhase) { phase in
-            if phase == .active { background.activate(); books = Shelf.all() }
+            if phase == .active { background.foreground(); reloadBooks() }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .pocketDownloadCommitted)) { _ in books = Shelf.all() }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in background.activate() }
+        .task { reloadBooks() }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketDownloadCommitted)) { _ in reloadBooks() }
         .sheet(isPresented:$catalog) { CatalogSearchView() }
-        .sheet(isPresented:$online) { AddOnline(initial:resumeCode) { _ in books = Shelf.all() } }
+        .sheet(isPresented:$online) { AddOnline(initial:resumeCode) { _ in reloadBooks() } }
         .sheet(item:$file) { item in
             Share(url:item.url)
         }
         .alert("提示",isPresented:Binding(get:{ !errorText.isEmpty },set:{ if !$0 { errorText = "" } })) { Button("知道了") {} } message: { Text(errorText) }
         .confirmationDialog("删除本机副本？",isPresented:Binding(get:{ removing != nil },set:{ if !$0 { removing = nil } }),titleVisibility:.visible,presenting:removing) { b in
             Button("删除",role:.destructive) {
-                do {
-                    try FileManager.default.removeItem(at:b.folder)
-                    UserDefaults.standard.removeObject(forKey:b.key)
-                    if let code = b.pendingCode, Routes.validNumber(code) == code {
-                        try? FileManager.default.removeItem(at:LocalEngine.folder(code))
-                    }
-                    books.removeAll { $0.id == b.id }
-                } catch { errorText = error.localizedDescription }
+                working = "删除本机副本…"
+                shelfRevision += 1
+                Task {
+                    defer { working = "" }
+                    do {
+                        try await Task.detached(priority:.utility) {
+                            try FileManager.default.removeItem(at:b.folder)
+                            if let code = b.pendingCode, Routes.validNumber(code) == code {
+                                try? FileManager.default.removeItem(at:LocalEngine.folder(code))
+                            }
+                        }.value
+                        UserDefaults.standard.removeObject(forKey:b.key)
+                        books.removeAll { $0.id == b.id }
+                        reloadBooks()
+                    } catch { errorText = error.localizedDescription }
+                }
             }
         }
     }
