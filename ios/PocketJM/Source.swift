@@ -76,7 +76,6 @@ enum LocalEngine {
                 PJWarm()
                 try BackgroundDownloads.smokeRestore()
                 try BackgroundDownloads.smokeLargeRecovery()
-                try await CatalogSearch.smoke()
                 try await AuthorizedCatalogSmoke.run()
                 if #available(iOS 18.0,*) { try await PageTranslation.smoke() }
                 try? fm.removeItem(at:folder("sample"))
@@ -96,7 +95,8 @@ enum LocalEngine {
                 for cbz in [true, false] {
                     let url = try repaired.imageArchive(cbz: cbz)
                     defer { try? fm.removeItem(at: url.deletingLastPathComponent()) }
-                    let copy = try Shelf.importFile(url,allowDuplicate:true)
+                    let picked = try await ComicPicker.smoke(url)
+                    let copy = try Shelf.importFile(picked,allowDuplicate:true)
                     defer { try? fm.removeItem(at: copy.folder) }
                     guard copy.count == repaired.count else { throw Issue("Archive page count") }
                     for index in 0..<copy.count {

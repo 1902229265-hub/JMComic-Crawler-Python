@@ -99,7 +99,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     private var preparationSeconds: Double = 0
     private var storedBytes: Int64 = 0
     private var taskIDs: [Int: Int] = [:]
-    private var pendingSubmission = Set<Int>()
+    private var pendingSubmission = IndexSet()
     private var submissionPump: Task<Void,Never>?
     var queuedCount:Int { pendingSubmission.count }
     var connectionReady:Bool { connected && !connecting }
@@ -622,17 +622,30 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                     while !Task.isCancelled && !preparationCancelled && !storageFailed {
                         do {
                             let next = cursor
-                            let chunk = try await Task.detached(priority:.utility) { () -> BackgroundPlan? in
-                                let file = chunks.appendingPathComponent("\(next).json")
-                                guard FileManager.default.fileExists(atPath:file.path) else { return nil }
-                                return try JSONDecoder().decode(BackgroundPlan.self,from:Data(contentsOf:file))
+                            // Drain contiguous completed chapters in one snapshot. Avoid
+                            // validating, persisting and scheduling every prefix separately.
+                            let batch = try await Task.detached(priority:.userInitiated) { () -> [BackgroundPlan] in
+                                var plans = [BackgroundPlan]()
+                                for offset in 0..<16 {
+                                    let file = chunks.appendingPathComponent("\(next+offset).json")
+                                    guard FileManager.default.fileExists(atPath:file.path) else { break }
+                                    plans.append(try JSONDecoder().decode(BackgroundPlan.self,from:Data(contentsOf:file)))
+                                }
+                                return plans
                             }.value
                             guard !Task.isCancelled, !preparationCancelled else { return }
-                            if let chunk, let pages = chunk.pages {
-                                gathered.append(contentsOf:pages)
+                            if let chunk = batch.first {
+                                for part in batch {
+                                    guard let pages = part.pages, !pages.isEmpty, pages.count <= 2000 - gathered.count else {
+                                        throw Issue("章节准备数据无效")
+                                    }
+                                    gathered.append(contentsOf:pages)
+                                }
                                 try acceptPlan(BackgroundPlan(title:chunk.title,pages:gathered),code:code,id:id,startedAt:startedAt,complete:false)
-                                cursor += 1
-                            } else { try await Task.sleep(nanoseconds:200_000_000) }
+                                cursor += batch.count
+                            } else {
+                                try await Task.sleep(nanoseconds:cursor == 0 ? 50_000_000 : 150_000_000)
+                            }
                         } catch is CancellationError { return }
                         catch {
                             message = error.localizedDescription
@@ -773,7 +786,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         }
         for index in indices { self.job?.attempts[index, default: 0] += 1 }
         guard persist() else { return }
-        pendingSubmission.formUnion(indices)
+        pendingSubmission.formUnion(IndexSet(indices))
         pumpSubmission()
         publishProgress(immediate:true)
     }
@@ -795,7 +808,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         submissionPump = Task {
             while !Task.isCancelled, connected, !connecting, !storageFailed, job?.paused == false,
                   !pendingSubmission.isEmpty {
-                let batch = pendingSubmission.sorted().prefix(24)
+                let batch = Array(pendingSubmission.prefix(24))
                 for index in batch {
                     pendingSubmission.remove(index)
                     enqueue(index)
@@ -817,6 +830,10 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         request.httpMethod = "GET"
         for (key,value) in job.pages[index].headers { request.setValue(value, forHTTPHeaderField: key) }
         let task = session.downloadTask(with: request)
+        if index == 0, let start = job.startedAt {
+            let elapsed = Date().timeIntervalSince(start)
+            logger.info("Initial page submitted after seconds=\(elapsed)")
+        }
         task.taskDescription = "\(job.id.uuidString):\(index)"
         if delayed { task.earliestBeginDate = Date().addingTimeInterval(3 * Double(job.attempts[index] ?? 1)) }
         taskIDs[index] = task.taskIdentifier
@@ -863,14 +880,14 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
+        // The common progress callback needs no identifier parsing or book lookup.
+        guard totalBytesWritten > Self.maxPage || totalBytesExpectedToWrite > Self.maxPage else { return }
         guard sessionStorage === session, let index = index(downloadTask), job?.sizes[index] == nil,
               ((connecting || !connected) && taskIDs[index] == nil) || taskIDs[index] == downloadTask.taskIdentifier else { return }
-        if totalBytesWritten > Self.maxPage || totalBytesExpectedToWrite > Self.maxPage {
-            if job?.failures[index] != "单页超过 32 MB" {
-                job?.failures[index] = "单页超过 32 MB"
-                _ = persist()
-                downloadTask.cancel()
-            }
+        if job?.failures[index] != "单页超过 32 MB" {
+            job?.failures[index] = "单页超过 32 MB"
+            _ = persist()
+            downloadTask.cancel()
         }
     }
 
@@ -911,7 +928,13 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
             storedBytes += size
             self.job?.failures.removeValue(forKey: index)
             let now = Date()
-            if self.job?.firstPageAt == nil { self.job?.firstPageAt = now }
+            if self.job?.firstPageAt == nil {
+                self.job?.firstPageAt = now
+                if let start = job.startedAt {
+                    let elapsed = now.timeIntervalSince(start)
+                    logger.info("First page received after seconds=\(elapsed)")
+                }
+            }
             if job.planComplete != false && self.job?.sizes.count == job.pages.count { self.job?.transferFinishedAt = now }
             if let started = job.startedAt {
                 let seconds = max(0.01,now.timeIntervalSince(started))

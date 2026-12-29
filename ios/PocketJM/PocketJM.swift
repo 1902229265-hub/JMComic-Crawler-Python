@@ -40,8 +40,9 @@ struct Home: View {
     @State private var opened: Book?
     @State private var removing: Book?
     @State private var file: SharedFile?
-    @State private var importing = false
-    @State private var importingFolder = false
+    @State private var selection: ComicSelection?
+    @State private var pendingImport: Result<URL, Error>?
+    @State private var importStatus = ""
     @State private var importTask: Task<Book,Error>?
     @State private var resumeCode = ""
     @State private var online = false
@@ -61,6 +62,26 @@ struct Home: View {
                 Logger(subsystem:"app.pocketjm.reader",category:"Performance").info("shelfLoad books=\(result.count) ms=\(ms)")
             }
         }
+    }
+    // Present alerts only after UIKit has finished dismissing the picker.
+    private func beginImport() {
+        guard let result = pendingImport else { return }
+        pendingImport = nil
+        do {
+            let url = try result.get()
+            working = "正在读取并校验漫画…"
+            let task = Task.detached(priority:.userInitiated) { try Shelf.importFile(url) }
+            importTask = task
+            Task { @MainActor in
+                defer { working = ""; importTask = nil }
+                do {
+                    let book = try await task.value
+                    importStatus = "已导入「\(book.title)」· \(book.count) 页"
+                    reloadBooks()
+                } catch is CancellationError { importStatus = "已取消导入" }
+                catch { importStatus = "导入失败：" + error.localizedDescription; errorText = importStatus }
+            }
+        } catch { errorText = error.localizedDescription }
     }
     enum ExportFormat { case pdf, zip, cbz }
     func export(_ b:Book, format: ExportFormat = .pdf) {
@@ -105,22 +126,24 @@ struct Home: View {
                     VStack(alignment:.leading,spacing:14) {
                         Label("Pocket JM",systemImage:"books.vertical.fill").font(.title2.bold()).foregroundStyle(.white)
                         HStack {
-                            Menu {
-                                Button("ZIP / CBZ / PDF 文件") { importingFolder = false; importing = true }
-                                Button("已解压图片文件夹") { importingFolder = true; importing = true }
-                            } label: { Label("导入漫画",systemImage:"square.and.arrow.down") }
-                                .buttonStyle(.borderedProminent).tint(.orange).foregroundColor(.black)
+                            Button { importStatus = ""; selection = .file } label: {
+                                Label("导入文件",systemImage:"square.and.arrow.down")
+                            }.buttonStyle(.borderedProminent).tint(.orange).foregroundColor(.black)
+                                .accessibilityIdentifier("import.file")
                             Button {
                                 resumeCode = ""; online = true
                             } label: {
                                 Text(background.job == nil ? "编号下载" : (background.job?.planComplete == false ? "下载 · 已接收 \(background.job?.sizes.count ?? 0) 页" : "下载 · \(background.job?.sizes.count ?? 0)/\(background.job?.pages.count ?? 0)"))
                             }.buttonStyle(.bordered).tint(.white)
                         }
-                        Button {
-                            catalog = true
-                        } label: {
-                            Label("多源搜索",systemImage:"magnifyingglass")
+                        Button { importStatus = ""; selection = .folder } label: {
+                            Label("导入图片文件夹", systemImage:"folder")
                         }.buttonStyle(.bordered).tint(.white)
+                            .accessibilityIdentifier("import.folder")
+                        Button { catalog = true } label: {
+                            Label("授权目录 / 链接导入",systemImage:"link")
+                        }.buttonStyle(.bordered).tint(.white)
+                        if !importStatus.isEmpty { Text(importStatus).font(.callout).foregroundStyle(.white) }
                     }.padding(.vertical,10)
                 }.listRowBackground(Color(red:0.07,green:0.25,blue:0.22))
                 Section("本机书架 · \(books.count)") {
@@ -139,17 +162,10 @@ struct Home: View {
                 }
             }
         }.preferredColorScheme(night ? .dark : nil)
-        .fileImporter(isPresented:$importing,allowedContentTypes:importingFolder ? [.folder] : [.data,.zip,.pdf,UTType(filenameExtension:"cbz") ?? .data]) { result in
-            working = "导入中…"
-            Task {
-                defer { working = ""; importTask = nil }
-                do {
-                    let url = try result.get()
-                    let task = Task.detached(priority:.userInitiated) { try Shelf.importFile(url) }
-                    importTask = task
-                    _ = try await task.value
-                    reloadBooks()
-                } catch is CancellationError {} catch { errorText = error.localizedDescription }
+        .sheet(item:$selection,onDismiss:beginImport) { kind in
+            ComicPicker(kind:kind) { result in
+                pendingImport = result
+                selection = nil
             }
         }
         .fullScreenCover(item:$opened,onDismiss:{ revision += 1 }) { Reader(book:$0) }
@@ -158,7 +174,7 @@ struct Home: View {
         }
         .task { reloadBooks() }
         .onReceive(NotificationCenter.default.publisher(for: .pocketDownloadCommitted)) { _ in reloadBooks() }
-        .sheet(isPresented:$catalog) { CatalogSearchView() }
+        .sheet(isPresented:$catalog) { AuthorizedCatalogView() }
         .sheet(isPresented:$online) { AddOnline(initial:resumeCode) { _ in reloadBooks() } }
         .sheet(item:$file) { item in
             Share(url:item.url)

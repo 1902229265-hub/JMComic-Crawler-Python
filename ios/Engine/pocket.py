@@ -1,4 +1,6 @@
 import json,os,threading,time
+from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 from pathlib import Path
 from urllib.parse import urlencode,urlsplit
 import _pocket
@@ -163,10 +165,87 @@ class AppleHTTP(Postman):
 
 Postmans.register(AppleHTTP)
 
+def _check_chapter(client, photo):
+    if blocked.is_set() or _pocket.cancelled():
+        raise RuntimeError('stopped')
+    client.check_photo(photo)
+    if blocked.is_set() or _pocket.cancelled():
+        raise RuntimeError('stopped')
+    return photo
+
+
+def _ordered_chapters(client, album, saved_order, width=3):
+    # Prime shared client metadata with the first unsaved request. Never submit
+    # an album-sized pool or let out-of-order responses renumber pages.
+    chapters = iter(album)
+    for expected in saved_order:
+        photo = next(chapters, None)
+        if photo is None or str(photo.photo_id) != expected:
+            raise ValueError('chapter order changed')
+        yield photo
+    first = next(chapters, None)
+    if first is None:
+        return
+    yield _check_chapter(client, first)
+    if width == 1:
+        for photo in chapters:
+            yield _check_chapter(client, photo)
+        return
+    with ThreadPoolExecutor(max_workers=width) as workers:
+        waiting = deque()
+        try:
+            while True:
+                while len(waiting) < width:
+                    if blocked.is_set() or _pocket.cancelled():
+                        raise RuntimeError('stopped')
+                    photo = next(chapters, None)
+                    if photo is None:
+                        break
+                    waiting.append(workers.submit(_check_chapter, client, photo))
+                if not waiting:
+                    return
+                yield waiting.popleft().result()
+        finally:
+            for pending in waiting:
+                pending.cancel()
+
+
 class Progress(jm.JmDownloader):
+    # Foreground: overlap one metadata request with the current chapter's images.
+    # The engine still schedules one chapter of image downloads at a time.
+    def download_by_album_detail(self, album):
+        if len(album) < 2:
+            return super().download_by_album_detail(album)
+        self._next_chapter = None
+        self._following = {id(album[i]): album[i+1] for i in range(len(album)-1)}
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            self._metadata_worker = worker
+            try:
+                return super().download_by_album_detail(album)
+            finally:
+                self._following.clear()
+                if self._next_chapter is not None:
+                    self._next_chapter[1].cancel()
+                self._next_chapter = None
+
+    def download_by_photo_detail(self, photo):
+        pending = getattr(self, '_next_chapter', None)
+        if pending is not None and pending[0] is photo:
+            self._next_chapter = None
+            try:
+                pending[1].result()
+            except Exception:
+                # A speculative failure must not bypass the normal chapter handler.
+                if blocked.is_set() or _pocket.cancelled():
+                    raise
+        return super().download_by_photo_detail(photo)
+
     def before_photo(self,photo):
         super().before_photo(photo)
         self.layout[str(photo.photo_id)]=[None]*len(photo)
+        following = getattr(self, '_following', {}).get(id(photo))
+        if following is not None and not photo.skip and not blocked.is_set() and not _pocket.cancelled():
+            self._next_chapter = (following, self._metadata_worker.submit(_check_chapter, self.client, following))
         if sum(map(len,self.layout.values()))>2000:
             blocked.set()
             errors.append('超过 2000 页')
@@ -210,19 +289,24 @@ class Progress(jm.JmDownloader):
         if blocked.is_set() or _pocket.cancelled():raise RuntimeError('stopped')
         path=Path(self.option.decide_image_filepath(image))
         if not path.resolve().is_relative_to(current_root):raise ValueError('path')
+        verified = None
         if path.exists():
             try:
-                if not 0<path.stat().st_size<=33554432:raise ValueError()
+                verified = path.stat()
+                if not 0<verified.st_size<=33554432:raise ValueError()
                 _pocket.dimensions(path.read_bytes())
             except (OSError,ValueError):
+                verified = None
                 path.unlink(missing_ok=True)
         key=(str(image.aid),image.index)
         for attempt in range(2):
             if blocked.is_set() or _pocket.cancelled():raise RuntimeError('stopped')
             try:
                 result=super().download_by_image_detail(image)
-                if not 0<path.stat().st_size<=33554432:raise ValueError('size')
-                _pocket.dimensions(path.read_bytes())
+                actual = path.stat()
+                if not 0 < actual.st_size <= 33554432: raise ValueError('size')
+                if verified is None or (verified.st_ino, verified.st_mtime_ns, verified.st_size) != (actual.st_ino, actual.st_mtime_ns, actual.st_size):
+                    _pocket.dimensions(path.read_bytes())
                 break
             except Exception as exc:
                 path.unlink(missing_ok=True)
@@ -361,7 +445,8 @@ def background_plan(code, directory, mode):
                     if chapter not in saved_by_chapter: saved_order.append(chapter)
                     elif saved_order[-1]!=chapter: raise ValueError('noncontiguous chapter')
                     saved_by_chapter.setdefault(chapter,[]).append(item)
-        for chapter_index,photo in enumerate(album):
+        ordered = _ordered_chapters(client, album, saved_order, 3 if streaming else 1)
+        for chapter_index,photo in enumerate(ordered):
             start=len(pages)
             if blocked.is_set() or _pocket.cancelled():raise RuntimeError('stopped')
             if chapter_index<len(saved_order):
@@ -369,7 +454,6 @@ def background_plan(code, directory, mode):
                 if chapter!=saved_order[chapter_index]: raise ValueError('chapter order changed')
                 pages.extend(saved_by_chapter[chapter])
             else:
-                client.check_photo(photo)
                 if not len(photo):raise ValueError('empty chapter')
                 for image in photo:
                     if blocked.is_set() or _pocket.cancelled():raise RuntimeError('stopped')
@@ -385,6 +469,9 @@ def background_plan(code, directory, mode):
         return json.dumps({'title':str(album.name)[:100],'pages':pages})
     except Exception:
         return json.dumps({'error':(errors[-1] if errors else '无法准备完整章节列表')+'。请在前台重试。'})
+    finally:
+        if 'ordered' in locals():
+            ordered.close()
 
 
 def background_refresh(code, directory, mode):

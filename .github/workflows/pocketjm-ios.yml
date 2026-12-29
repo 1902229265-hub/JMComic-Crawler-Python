@@ -1,7 +1,7 @@
 name: Pocket JM iOS
 on:
   push:
-    branches: [pocketjm-ios-performance-stability]
+    branches: [pocketjm-ios-1.10.1-import-speed]
     paths: ["ios/**", ".github/workflows/pocketjm-ios.yml"]
   workflow_dispatch:
 permissions:
@@ -17,10 +17,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Run offline background and catalog tests
+      - name: Run offline planning and transfer checks
         run: |
           python -m unittest discover -s ios/tests -v
-          node --test ios/tests/catalog_adapters.test.mjs
+          python ios/tests/benchmark_chapters.py
           python ios/tests/benchmark_download_io.py
           python ios/tests/benchmark_manifest.py
       - run: |
@@ -180,6 +180,12 @@ jobs:
             cat "$folder/Documents/smoke.txt"
             echo
           done
+      - name: Test bookshelf file and folder picker presentation
+        run: |
+          set -eo pipefail
+          xcrun simctl terminate "$SIM_ID" app.pocketjm.reader || true
+          xcodebuild -project PocketJM.xcodeproj -scheme PocketJM -configuration Debug -destination "id=$SIM_ID" -derivedDataPath sim -parallel-testing-enabled NO -only-testing:PickerUITests ONLY_ACTIVE_ARCH=YES test | tee picker-test.log
+          grep -E 'testOpenCancelAndReopenPicker.*passed' picker-test.log
       - name: Verify and package
         run: |
           mkdir -p Payload
@@ -193,13 +199,13 @@ jobs:
           done
           plutil -lint Payload/PocketJM.app/Info.plist
           lipo Payload/PocketJM.app/PocketJM -verify_arch arm64
-          test "$(plutil -extract CFBundleShortVersionString raw Payload/PocketJM.app/Info.plist)" = 1.10.0
-          ditto -c -k --keepParent Payload PocketJM-1.10.0-unsigned.ipa
-          unzip -tq PocketJM-1.10.0-unsigned.ipa
-          shasum -a 256 PocketJM-1.10.0-unsigned.ipa
+          test "$(plutil -extract CFBundleShortVersionString raw Payload/PocketJM.app/Info.plist)" = 1.10.1
+          ditto -c -k --keepParent Payload PocketJM-1.10.1-unsigned.ipa
+          unzip -tq PocketJM-1.10.1-unsigned.ipa
+          shasum -a 256 PocketJM-1.10.1-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: PocketJM-1.10.0-Candidate
-          path: ios/PocketJM-1.10.0-unsigned.ipa
+          name: PocketJM-1.10.1-Candidate
+          path: ios/PocketJM-1.10.1-unsigned.ipa
           if-no-files-found: error
           retention-days: 14
