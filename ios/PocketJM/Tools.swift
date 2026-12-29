@@ -364,89 +364,151 @@ struct PageTranslation: View {
             }.clipped()
         }.aspectRatio(image.size.width/max(1,image.size.height),contentMode:.fit)
     }
-    var body:some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment:.leading,spacing:12) {
-                    Picker("原文",selection:$lang) {
-                        Text("日语").tag("ja")
-                        Text("英语").tag("en")
-                        Text("韩语").tag("ko")
-                    }.pickerStyle(.segmented)
-                    Picker("显示方式",selection:$overlay) {
-                        Text("原图译文覆盖").tag(true)
-                        Text("文字对照").tag(false)
-                    }.pickerStyle(.segmented)
-                    if !status.isEmpty { Text(status).font(.footnote).foregroundStyle(.secondary) }
-                    if overlay, let image {
-                        translatedPage(image)
-                        if let selected, regions.indices.contains(selected) {
-                            VStack(alignment:.leading,spacing:6) {
-                                Text(regions[selected].original).foregroundStyle(.secondary)
-                                Text(regions[selected].translated)
-                            }.textSelection(.enabled)
-                        }
-                        Text("触碰译文查看完整内容；可切换文字对照。不会修改原图。").font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        ForEach(regions.indices,id:\.self) { i in
-                            VStack(alignment:.leading,spacing:6) {
-                                Text(regions[i].original).font(.callout).foregroundStyle(.secondary)
-                                if !regions[i].translated.isEmpty { Text(regions[i].translated) }
-                                Divider()
-                            }.textSelection(.enabled)
-                        }
-                    }
-                    Button("重新识别"){retry += 1}
-                }.padding()
-            }.navigationTitle("当前页 · 简中翻译").navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("完成"){dismiss()} }
-            .task(id:lang+String(retry)) {
-                let token = UUID()
-                generation = token
-                config = nil; regions = []; selected = nil; status = "正在识别文字…"
-                let language = lang, path = url
-                let bypass = retry > 0
-                do {
-                    let result = try await Task.detached {
-                        let localCache = try? Self.cache(path,language)
-                        let preview = Self.preview(path)
-                        if !bypass, let localCache, let data = try? Data(contentsOf:localCache),
-                           let rows = try? JSONDecoder().decode([TextRegion].self,from:data), !rows.isEmpty {
-                            return (rows,preview,localCache,true)
-                        }
-                        return (try Self.recognize(path,language),preview,localCache,false)
-                    }.value
-                    try Task.checkCancellation()
-                    guard generation == token else { return }
-                    regions = result.0; image = result.1; cacheURL = result.2
-                    if result.3 { status = "已读取本地译文缓存。"; return }
-                    guard !regions.isEmpty else { status = "没有识别到文字，试试切换原文语言。"; return }
-                    status = "正在翻译 \(regions.count) 个文字区域…"
-                    config = .init(source:Locale.Language(identifier:language),target:Locale.Language(identifier:"zh-Hans"))
-                } catch { if !Task.isCancelled && generation == token { status = error.localizedDescription } }
+    private var controls: some View {
+        VStack(spacing: 12) {
+            Picker("原文", selection: $lang) {
+                Text("日语").tag("ja")
+                Text("英语").tag("en")
+                Text("韩语").tag("ko")
             }
-            .translationTask(config) { session in
-                let source = regions, token = generation
-                guard !source.isEmpty else {return}
-                do {
-                    let inputs = source.enumerated().map { TranslationSession.Request(sourceText:$0.element.original,clientIdentifier:String($0.offset)) }
-                    let results = try await session.translations(from:inputs)
-                    guard !Task.isCancelled, generation == token else {return}
-                    var output = source
-                    for item in results {
-                        if let id = item.clientIdentifier, let i = Int(id), output.indices.contains(i) {
-                            output[i].translated = item.targetText
-                        }
-                    }
-                    regions = output
-                    let completed = output.filter { !$0.translated.isEmpty }.count
-                    status = completed == output.count ? "翻译完成；竖排、手写字和文字排版可能有误。"
-                        : "翻译完成 \(completed)/\(output.count) 个区域，其余保留原文。"
-                    if let cacheURL, completed == output.count { Self.writeCache(output,to:cacheURL) }
-                } catch {
-                    if !Task.isCancelled && generation == token { status = "翻译未完成，请检查系统语言包。"+error.localizedDescription }
+            .pickerStyle(.segmented)
+            Picker("显示方式", selection: $overlay) {
+                Text("原图译文覆盖").tag(true)
+                Text("文字对照").tag(false)
+            }
+            .pickerStyle(.segmented)
+        }
+    }
+
+    private struct TextPair: View {
+        let region: TextRegion
+        var body: some View {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(region.original).font(.callout).foregroundStyle(.secondary)
+                if !region.translated.isEmpty { Text(region.translated) }
+            }
+            .textSelection(.enabled)
+        }
+    }
+
+    @ViewBuilder
+    private var pageContent: some View {
+        if overlay, let image {
+            translatedPage(image)
+            if let selected, regions.indices.contains(selected) {
+                TextPair(region: regions[selected])
+            }
+            Text("触碰译文查看完整内容；可切换文字对照。不会修改原图。")
+                .font(.caption).foregroundStyle(.secondary)
+        } else {
+            ForEach(regions.indices, id: \.self) { index in
+                VStack(alignment: .leading, spacing: 6) {
+                    TextPair(region: regions[index])
+                    Divider()
                 }
             }
+        }
+    }
+
+    private var scrollContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                controls
+                if !status.isEmpty {
+                    Text(status).font(.footnote).foregroundStyle(.secondary)
+                }
+                pageContent
+                Button("重新识别") { retry += 1 }
+            }
+            .padding()
+        }
+    }
+
+    @MainActor
+    private func recognizePage() async {
+        let token = UUID()
+        generation = token
+        config = nil
+        regions = []
+        selected = nil
+        status = "正在识别文字…"
+        let language = lang
+        let path = url
+        let bypass = retry > 0
+        do {
+            let result = try await Task.detached { () throws -> ([TextRegion], UIImage?, URL?, Bool) in
+                let localCache = try? Self.cache(path,language)
+                let preview = Self.preview(path)
+                if !bypass, let localCache, let data = try? Data(contentsOf:localCache),
+                   let rows = try? JSONDecoder().decode([TextRegion].self,from:data), !rows.isEmpty {
+                    return (rows,preview,localCache,true)
+                }
+                return (try Self.recognize(path,language),preview,localCache,false)
+            }.value
+            try Task.checkCancellation()
+            guard generation == token else { return }
+            regions = result.0
+            image = result.1
+            cacheURL = result.2
+            if result.3 {
+                status = "已读取本地译文缓存。"
+                return
+            }
+            guard !regions.isEmpty else {
+                status = "没有识别到文字，试试切换原文语言。"
+                return
+            }
+            status = "正在翻译 \(regions.count) 个文字区域…"
+            config = .init(source: Locale.Language(identifier:language), target: Locale.Language(identifier:"zh-Hans"))
+        } catch {
+            if !Task.isCancelled && generation == token { status = error.localizedDescription }
+        }
+    }
+
+    @MainActor
+    private func translatePage(_ session: TranslationSession) async {
+        let source = regions
+        let token = generation
+        guard !source.isEmpty else { return }
+        do {
+            let inputs: [TranslationSession.Request] = source.enumerated().map { entry in
+                TranslationSession.Request(sourceText: entry.element.original, clientIdentifier: String(entry.offset))
+            }
+            let results = try await session.translations(from: inputs)
+            guard !Task.isCancelled, generation == token else { return }
+            var output = source
+            for item in results {
+                if let id = item.clientIdentifier, let index = Int(id), output.indices.contains(index) {
+                    output[index].translated = item.targetText
+                }
+            }
+            regions = output
+            let completed = output.filter { !$0.translated.isEmpty }.count
+            status = completed == output.count
+                ? "翻译完成；竖排、手写字和文字排版可能有误。"
+                : "翻译完成 \(completed)/\(output.count) 个区域，其余保留原文。"
+            if let cacheURL, completed == output.count { Self.writeCache(output,to:cacheURL) }
+        } catch {
+            if !Task.isCancelled && generation == token {
+                status = "翻译未完成，请检查系统语言包。"+error.localizedDescription
+            }
+        }
+    }
+
+    private var navigationContent: some View {
+        scrollContent
+            .navigationTitle("当前页 · 简中翻译")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("完成") { dismiss() } }
+    }
+
+    var body: some View {
+        NavigationStack {
+            navigationContent
+                .task(id: lang + String(retry)) { await recognizePage() }
+                .translationTask(config) { session in
+                    await translatePage(session)
+                }
         }
     }
 }
