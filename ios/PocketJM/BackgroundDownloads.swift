@@ -80,6 +80,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     private var manifestGeneration = 0
     private var recoveryNeeded = false
     private var automaticRecoveryAttempts = 0
+    private var automaticReconnectAttempted = false
     private var preparationCancelled = false
     @Published private(set) var planning = false
     private var connectionGeneration = UUID()
@@ -360,9 +361,10 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     }
 
     private func recoverIfPossible() {
-        guard recoveryNeeded, UIApplication.shared.applicationState == .active,
-              active == 0, pendingSubmission.isEmpty, !busy, !preparingPage, !storageFailed, let job, !job.paused,
-              automaticRecoveryAttempts < 1, job.sizes.count < job.pages.count else { return }
+        guard let job, !job.paused, UIApplication.shared.applicationState == .active,
+              active == 0, pendingSubmission.isEmpty, !busy, !preparingPage, !storageFailed,
+              Self.canResubmitAfterReconnect(needed:recoveryNeeded,connected:connected,connecting:connecting,
+                  attempts:automaticRecoveryAttempts,missing:job.pages.count-job.sizes.count) else { return }
         recoveryNeeded = false
         automaticRecoveryAttempts += 1
         message = "后台连接已恢复，重新提交缺少的页面…"
@@ -374,7 +376,17 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     func activate() {
         guard UIApplication.shared.applicationState == .active, !busy, !preparingPage,
               !storageFailed, let job, !job.paused else { return }
-        if recoveryNeeded && active == 0 { recoverIfPossible() }
+        if recoveryNeeded && active == 0 {
+            // The session can invalidate during asynchronous resume/restore.
+            // Never consume the automatic resubmission allowance before a
+            // successful system-task enumeration; bound reconnect attempts too.
+            if !connected && !connecting && !automaticReconnectAttempted {
+                automaticReconnectAttempted = true
+                connect(force:true)
+                return
+            }
+            recoverIfPossible()
+        }
         if active == 0 && pendingSubmission.isEmpty && job.planComplete != false && job.sizes.count == job.pages.count {
             guard automaticSaveAttempted != job.id else { return }
             automaticSaveAttempted = job.id
@@ -452,6 +464,10 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         } catch { message = error.localizedDescription }
     }
 
+    private nonisolated static func canResubmitAfterReconnect(needed:Bool,connected:Bool,connecting:Bool,attempts:Int,missing:Int) -> Bool {
+        needed && connected && !connecting && attempts < 1 && missing > 0
+    }
+
     private nonisolated static func canPrepare(lowPower: Bool, thermal: ProcessInfo.ThermalState) -> Bool {
         !lowPower && (thermal == .nominal || thermal == .fair)
     }
@@ -512,7 +528,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         if job != nil { _ = persist() }
         if let callback = completion { completion = nil; callback() }
         publishProgress(immediate:true)
-        if !busy && job != nil && UIApplication.shared.applicationState == .active && automaticRecoveryAttempts < 1 { connect(force:true) }
+        if !busy { activate() }
     }
 
     private func index(_ task: URLSessionTask) -> Int? {
@@ -557,6 +573,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
             performance = ""
             resetPreparation(allowed:true)
             automaticRecoveryAttempts = 0
+            automaticReconnectAttempted = false
             automaticSaveAttempted = nil
             recoveryNeeded = false
         }
@@ -722,8 +739,9 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 readyToPrepare = Set(local.0.sizes.keys).subtracting(preparedIndices)
                 pipelineAllowed = true
                 job?.paused = false
-                recoveryNeeded = false
+                recoveryNeeded = !connected
                 automaticRecoveryAttempts = 0
+                automaticReconnectAttempted = false
                 automaticSaveAttempted = nil
                 let elapsed = ProcessInfo.processInfo.systemUptime - started
                 logger.info("Resume preparation seconds=\(elapsed) received=\(local.0.sizes.count) stale=\(stale.count)")
@@ -735,13 +753,19 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
 
     private func scheduleMissing(reset: Bool) {
         guard let job, !job.paused else { return }
-        guard connected && !connecting else { _ = persist(); return }
         let missing = job.pages.indices.filter { job.sizes[$0] == nil && taskIDs[$0] == nil && !pendingSubmission.contains($0) }
         if reset {
             for index in missing {
                 self.job?.attempts[index] = 0
                 self.job?.failures.removeValue(forKey: index)
             }
+        }
+        // An explicit resume resets failures even if the system session
+        // invalidated during preparation. Enqueue only after reconciliation.
+        guard connected && !connecting else {
+            recoveryNeeded = true
+            _ = persist()
+            return
         }
         // Persist attempts once before starting the batch, including all task identities.
         let indices = missing.filter { index in
@@ -928,7 +952,8 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         }
         if active == 0 && pendingSubmission.isEmpty {
             _ = persist()
-            if recoveryNeeded, automaticRecoveryAttempts < 1, !connecting, !busy, UIApplication.shared.applicationState == .active {
+            if recoveryNeeded, automaticRecoveryAttempts < 1, !automaticReconnectAttempted, !connecting, !busy, UIApplication.shared.applicationState == .active {
+                automaticReconnectAttempted = true
                 message = "后台连接中断，正在核对系统任务…"
                 connect(force:true)
                 return
@@ -1104,6 +1129,12 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
               !shouldRetry(paused:false,storageFailed:false,attempts:1,httpTransient:false,priorFailure:true,error:timeout),
               !shouldRetry(paused:false,storageFailed:false,attempts:1,httpTransient:false,priorFailure:false,error:otherDomain),
               shouldRetry(paused:false,storageFailed:false,attempts:1,httpTransient:true,priorFailure:true,error:nil),
+              !canResubmitAfterReconnect(needed:true,connected:false,connecting:false,attempts:0,missing:119),
+              !canResubmitAfterReconnect(needed:true,connected:true,connecting:true,attempts:0,missing:119),
+              canResubmitAfterReconnect(needed:true,connected:true,connecting:false,attempts:0,missing:119),
+              !canResubmitAfterReconnect(needed:true,connected:true,connecting:false,attempts:1,missing:119),
+              !canResubmitAfterReconnect(needed:true,connected:true,connecting:false,attempts:0,missing:0),
+              !canResubmitAfterReconnect(needed:false,connected:true,connecting:false,attempts:0,missing:119),
               canPrepare(lowPower:false,thermal:.nominal),canPrepare(lowPower:false,thermal:.fair),
               !canPrepare(lowPower:true,thermal:.nominal), !canPrepare(lowPower:false,thermal:.serious),
               !canPrepare(lowPower:false,thermal:.critical) else { throw Issue("Background retry/thermal policy") }
