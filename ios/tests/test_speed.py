@@ -112,6 +112,43 @@ class ChapterTests(unittest.TestCase):
                 stub.save_page(image)
                 self.assertEqual(check.call_count,count)
 
+    def test_save_page_with_symlink_root_rejects_escape(self):
+        root = self.root / "book"
+        alias = self.root / "alias"
+        outside = self.root / "book-other"
+        root.mkdir()
+        outside.mkdir()
+        alias.symlink_to(root, target_is_directory=True)
+        (root / "escape").symlink_to(outside, target_is_directory=True)
+        (root / "p.png").write_bytes(b"fixture")
+        (outside / "p.png").write_bytes(b"untouched")
+
+        engine = self.engine
+        engine.current_root = alias
+        engine._pocket.progress = lambda: 1
+        class Base:
+            def download_by_image_detail(self, image):
+                return "cached"
+        class Stub(engine.Progress, Base): pass
+        stub = Stub()
+        stub.option = types.SimpleNamespace(decide_image_filepath=lambda img: str(img.path))
+        image = types.SimpleNamespace(index=1, aid="1")
+        for path in (alias / "p.png", root.resolve() / "p.png"):
+            with self.subTest(inside=path):
+                image.path = path
+                stub.layout = {"1": [None]}
+                self.assertEqual(stub.save_page(image), "cached")
+                self.assertEqual(stub.layout["1"], ["p.png"])
+
+        for path in (alias / "escape" / "p.png", alias / ".." / "book-other" / "p.png"):
+            with self.subTest(outside=path):
+                image.path = path
+                stub.layout = {"1": [None]}
+                with self.assertRaisesRegex(ValueError, "^path$"):
+                    stub.save_page(image)
+                self.assertEqual(stub.layout["1"], [None])
+                self.assertEqual((outside / "p.png").read_bytes(), b"untouched")
+
 class HybridPlanning(unittest.TestCase):
     def setUp(self):
         case = fixture.BackgroundPlanTests()

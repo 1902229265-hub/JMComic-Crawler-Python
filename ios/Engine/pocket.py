@@ -288,7 +288,11 @@ class Progress(jm.JmDownloader):
         global written
         if blocked.is_set() or _pocket.cancelled():raise RuntimeError('stopped')
         path=Path(self.option.decide_image_filepath(image))
-        if not path.resolve().is_relative_to(current_root):raise ValueError('path')
+        # The root and page may use different aliases for the same directory.
+        root = current_root.resolve()
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root):
+            raise ValueError('path')
         verified = None
         if path.exists():
             try:
@@ -320,7 +324,7 @@ class Progress(jm.JmDownloader):
                 blocked.set()
                 errors.append('超过 1 GB 或 2000 页')
                 raise ValueError('limit')
-            self.layout[key[0]][key[1]-1]=str(path.relative_to(current_root))
+            self.layout[key[0]][key[1]-1]=str(resolved.relative_to(root))
         return result
 
 def fixture(opt,partial=False):
