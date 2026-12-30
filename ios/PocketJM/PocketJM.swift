@@ -219,6 +219,7 @@ struct Home: View {
         .fullScreenCover(item:$opened,onDismiss:{ revision += 1 }) { Reader(book:$0).overlay(alignment:.top) { incomingNotice } }
         .onChange(of: scenePhase) { phase in
             if phase == .active { background.foreground(); reloadBooks() }
+            else if phase == .background { background.enteredBackground() }
         }
         .task {
             #if targetEnvironment(simulator)

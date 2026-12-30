@@ -418,6 +418,7 @@ def background_plan(code, directory, mode):
     total=0
     window=Window(0)
     routes=None
+    plan_started=time.monotonic()
     try:
         if not (code.isascii() and code.isdigit() and 1<=len(code)<=9 and not code.startswith('0')):
             raise ValueError('bad id')
@@ -428,9 +429,17 @@ def background_plan(code, directory, mode):
           'download':{'cache':True}})
         client=opt.build_jm_client()
         album=client.get_album_detail(code)
+        album_seconds=time.monotonic()-plan_started
+        first_chapter_seconds=None
         pages=[]
         chunks=Path(directory)/'plan-parts'
-        streaming=mode==-3
+        hybrid=mode==-4
+        streaming=mode in (-3,-4)
+        def publish(name, items):
+            chunk=chunks/name
+            temporary=chunk.with_suffix('.tmp')
+            temporary.write_text(json.dumps({'title':str(album.name)[:100],'pages':items}))
+            temporary.replace(chunk)
         saved_by_chapter={}
         saved_order=[]
         if streaming:
@@ -454,19 +463,30 @@ def background_plan(code, directory, mode):
                 if chapter!=saved_order[chapter_index]: raise ValueError('chapter order changed')
                 pages.extend(saved_by_chapter[chapter])
             else:
+                if first_chapter_seconds is None:
+                    first_chapter_seconds=time.monotonic()-plan_started-album_seconds
                 if not len(photo):raise ValueError('empty chapter')
                 for image in photo:
                     if blocked.is_set() or _pocket.cancelled():raise RuntimeError('stopped')
-                    pages.append(_background_page(client,opt,image))
+                    item=_background_page(client,opt,image)
+                    if hybrid and isinstance(client,getattr(jm,'JmApiClient',())):
+                        media=jm.JmcomicText.parse_jm_media_url(item['url'],prefer_original=False)
+                        if media:
+                            # The same client-owned candidates as the foreground downloader.
+                            item['hosts']=media[1][:3]
+                    pages.append(item)
+                    if hybrid and chapter_index==0 and len(pages)==16 and len(photo)>16:
+                        # Preview is deliberately NOT a resumable complete chapter.
+                        publish('preview.json',pages)
                     if len(pages)>2000:raise ValueError('too many pages')
             if len(pages)>2000:raise ValueError('too many pages')
             if streaming:
-                chunk=chunks/f'{chapter_index}.json'
-                temporary=chunk.with_suffix('.tmp')
-                temporary.write_text(json.dumps({'title':str(album.name)[:100],'pages':pages[start:]}))
-                temporary.replace(chunk)
+                publish(f'{chapter_index}.json',pages[start:])
         if not pages or len(pages)<sum(map(len,saved_by_chapter.values())):raise ValueError('empty or shortened work')
-        return json.dumps({'title':str(album.name)[:100],'pages':pages})
+        result={'title':str(album.name)[:100],'pages':pages}
+        if hybrid:
+            result.update(albumSeconds=album_seconds,firstChapterSeconds=first_chapter_seconds)
+        return json.dumps(result)
     except Exception:
         return json.dumps({'error':(errors[-1] if errors else '无法准备完整章节列表')+'。请在前台重试。'})
     finally:

@@ -8,7 +8,7 @@ extension Notification.Name {
     static let pocketDownloadCommitted = Notification.Name("app.pocketjm.download.committed")
 }
 
-// One persistent background job. Network transfers run in the system process;
+// One persistent job with foreground and system transfer lanes;
 // image restoration and bookshelf publication happen in the foreground.
 struct BackgroundPage: Codable, Sendable {
     let url: String
@@ -17,6 +17,7 @@ struct BackgroundPage: Codable, Sendable {
     let suffix: String
     let decode: Bool
     let identity: String
+    var hosts: [String]? = nil
 }
 private struct SavedPlanPrefix: Encodable, Sendable { let pages:[BackgroundPage] }
 private struct RefreshRequest: Encodable, Sendable {
@@ -27,6 +28,8 @@ private struct BackgroundPlan: Decodable, Sendable {
     var title: String?
     var pages: [BackgroundPage]?
     var error: String? = nil
+    var albumSeconds: Double? = nil
+    var firstChapterSeconds: Double? = nil
 }
 struct BackgroundJob: Codable, Sendable {
     let id: UUID
@@ -42,6 +45,12 @@ struct BackgroundJob: Codable, Sendable {
     var firstPageAt: Date? = nil
     var transferFinishedAt: Date? = nil
     var planComplete: Bool? = nil
+    // nil also decodes every pre-hybrid manifest in the original system-only mode.
+    var hybridMode: Int? = nil
+    var previewOnly: Bool? = nil
+    var firstSubmittedAt: Date? = nil
+    var albumSeconds: Double? = nil
+    var firstChapterSeconds: Double? = nil
 }
 private struct RestoreCheckpoint: Codable, Equatable {
     struct Stamp: Codable, Equatable {
@@ -86,7 +95,10 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     private var connectionGeneration = UUID()
     private var connectionTimeout: Task<Void,Never>?
     @Published private(set) var busy = false
-    private(set) var active = 0
+    var active: Int { window.count }
+    var foregroundCount: Int { window.foreground.count }
+    var systemCount: Int { window.system.count }
+    var foregroundLimit: Int { window.limit }
     @Published private(set) var message = ""
     private(set) var performance = ""
     private(set) var preparedCount = 0
@@ -98,8 +110,31 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     private var preparedBytes: Int64 = 0
     private var preparationSeconds: Double = 0
     private var storedBytes: Int64 = 0
-    private var taskIDs: [Int: Int] = [:]
-    private var pendingSubmission = IndexSet()
+    private var window = TransferWindow()
+    private var pendingSubmission: IndexSet { window.pending }
+    private var startingMode: Int?
+    private var speed = ReceiptRate()
+    private var ranking = ImageHostRanking()
+    private var firstMetrics = false
+    private var handoffLease: UIBackgroundTaskIdentifier = .invalid
+    private var leaseKey = UUID()
+    private var isInBackground = false
+    private var needsRecoveryScan = false
+    private var directStorage: URLSession?
+    private var directSession: URLSession {
+        if let directStorage { return directStorage }
+        let config = URLSessionConfiguration.ephemeral
+        config.httpMaximumConnectionsPerHost = 16
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 45
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.urlCredentialStorage = nil
+        let created = URLSession(configuration:config,delegate:self,delegateQueue:.main)
+        directStorage = created
+        return created
+    }
     private var submissionPump: Task<Void,Never>?
     var queuedCount:Int { pendingSubmission.count }
     var connectionReady:Bool { connected && !connecting }
@@ -139,6 +174,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
 
     private init(_ ignored: Void) {
         super.init()
+        isInBackground = UIApplication.shared.applicationState == .background
         busy = true
         let launchStarted = ProcessInfo.processInfo.systemUptime
         Task {
@@ -151,6 +187,8 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 let loaded = try await Task.detached(priority:.utility) { try Self.loadSavedJob() }.value
                 job = loaded
                 if let loaded {
+                    window.configure(mode:loaded.hybridMode,background:isInBackground)
+                    needsRecoveryScan = loaded.hybridMode != nil && !loaded.paused
                     storedBytes = loaded.sizes.values.reduce(0,+)
                     pipelineAllowed = true
                     let prepared = try await Task.detached(priority:.utility) {
@@ -252,7 +290,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         message = "无法保存任务进度，已停止新增请求：\(error.localizedDescription)"
         job?.paused = true
         stopSubmission()
-        session.getAllTasks { tasks in tasks.forEach { $0.cancel() } }
+        cancelOwnedTasks()
         publishProgress(immediate:true)
     }
 
@@ -327,19 +365,17 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 self.connectionTimeout = nil
                 // The system list is authoritative; completions received
                 // after enumeration are excluded, including stale tasks.
-                self.taskIDs.removeAll()
+                self.window.clearSystem()
                 for task in tasks {
                     guard task.state != .completed, !self.completionsDuringConnect.contains(task.taskIdentifier) else { continue }
                     if let index = self.index(task), self.job?.sizes[index] == nil,
-                       self.taskIDs[index] == nil || self.taskIDs[index] == task.taskIdentifier {
-                        self.taskIDs[index] = task.taskIdentifier
+                       self.window.claim(index,task.taskIdentifier,.system,now:ProcessInfo.processInfo.systemUptime) {
                         if self.job?.paused == true || self.storageFailed { task.cancel() }
                     } else { task.cancel() }
                 }
                 self.connecting = false
                 self.connected = true
                 self.completionsDuringConnect.removeAll()
-                self.active = self.taskIDs.count
                 if let job = self.job, !self.storageFailed {
                     if self.active == 0 && job.sizes.count < job.pages.count {
                         self.message = "已恢复任务记录，可续传未完成的页面。"
@@ -348,13 +384,91 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 }
                 self.busy = false
                 self.publishProgress(immediate:true)
+                self.resumeAfterEnumeration()
                 if self.recoveryNeeded && self.active == 0 { self.recoverIfPossible() }
                 self.activate()
             }
         }
     }
 
+    private func cancelOwnedTasks() {
+        guard let job else { return }
+        let tag = job.id.uuidString + ":"
+        let systemIDs = Set(window.system.values), localIDs = Set(window.foreground.values)
+        for (store,ids) in [(directStorage,localIDs),(sessionStorage,systemIDs)] {
+            store?.getAllTasks { tasks in
+                for task in tasks where ids.contains(task.taskIdentifier) && task.taskDescription?.hasPrefix(tag) == true {
+                    task.cancel()
+                }
+            }
+        }
+        endLease()
+    }
+
+    private func resumeAfterEnumeration() {
+        guard needsRecoveryScan, connected, !connecting, !busy, !storageFailed,
+              let job, job.hybridMode != nil, !job.paused,
+              UIApplication.shared.applicationState == .active else { return }
+        needsRecoveryScan = false
+        // Raw files and checkpoints were scanned at startup, daemon tasks enumerated.
+        // The transient foreground session does not survive a process restart.
+        speed.reset(ProcessInfo.processInfo.systemUptime,storedBytes,job.sizes.count)
+        scheduleMissing(reset:false)
+    }
+
+    private func endLease() {
+        guard handoffLease != .invalid else { return }
+        let old = handoffLease
+        handoffLease = .invalid
+        leaseKey = UUID()
+        UIApplication.shared.endBackgroundTask(old)
+    }
+    private func releaseIfIdle() {
+        if pendingSubmission.isEmpty && foregroundCount == 0 && !planning && handoffLease != .invalid {
+            if job != nil { _ = persist() }
+            endLease()
+        }
+    }
+    func enteredBackground() {
+        guard !isInBackground else { return }
+        isInBackground = true
+        window.setBackground(true)
+        guard (job?.hybridMode != nil || (planning && startingMode != nil)),
+              job?.paused != true, !storageFailed else { return }
+        let key = UUID()
+        leaseKey = key
+        handoffLease = UIApplication.shared.beginBackgroundTask(withName:"Pocket JM handoff") { [weak self] in
+            Task { @MainActor in
+                guard let self, self.leaseKey == key else { return }
+                if self.job != nil { _ = self.persist() }
+                self.endLease()
+            }
+        }
+        // Let in-flight requests finish. Never cancel/re-fetch a valid page just
+        // because the scene is changing. The next batch now uses the daemon.
+        if job != nil { guard persist() else { endLease(); return } }
+        logger.info("Handoff direct=\(self.foregroundCount) system=\(self.systemCount) queued=\(self.queuedCount)")
+        pumpSubmission()
+        releaseIfIdle()
+    }
+
     func foreground() {
+        let returning = isInBackground
+        isInBackground = false
+        window.setBackground(false)
+        endLease()
+        if job?.hybridMode != nil || (planning && startingMode != nil) {
+            if returning {
+                speed.reset(ProcessInfo.processInfo.systemUptime,storedBytes,job?.sizes.count ?? 0)
+                logger.info("Return direct=\(self.foregroundCount) system=\(self.systemCount) queued=\(self.queuedCount)")
+            }
+            // Don't tear down or block the pump if the user returns halfway through handoff.
+            if !connected && !connecting && !busy { connect(force:true); return }
+            resumeAfterEnumeration()
+            pumpSubmission()
+            activate()
+            return
+        }
         guard !busy, !connecting, pendingSubmission.isEmpty else { return }
         if job != nil { connect(force:true) }
         else { activate() }
@@ -508,6 +622,20 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     }
 
     func urlSession(_ session:URLSession,didBecomeInvalidWithError error:Error?) {
+        if directStorage === session {
+            directStorage = nil
+            let lost = window.foreground
+            for (index,task) in lost {
+                window.finish(index,task,.foreground,success:false,now:ProcessInfo.processInfo.systemUptime)
+                if job?.sizes[index] == nil {
+                    job?.failures[index] = "前台连接已中断，可重试缺页"
+                }
+            }
+            if job != nil { _ = persist() }
+            pumpSubmission()
+            activate()
+            return
+        }
         guard sessionStorage === session else { return }
         stopSubmission()
         sessionStorage = nil
@@ -517,8 +645,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         connectionGeneration = UUID()
         connectionTimeout?.cancel()
         connectionTimeout = nil
-        taskIDs.removeAll()
-        active = 0
+        window.clearSystem()
         recoveryNeeded = job != nil && job?.paused == false
         if let error {
             let detail = error as NSError
@@ -539,9 +666,13 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         return index
     }
 
-    func start(_ code: String) {
+    func start(_ code: String, hybridMode: Int? = nil) {
         guard !busy, !storageFailed, job == nil, Routes.validNumber(code) == code else { return }
         guard connected else { connect(force:true); return }
+        startingMode = hybridMode
+        window.configure(mode:hybridMode,background:isInBackground)
+        firstMetrics = false
+        ranking = ImageHostRanking()
         continuePlanning(code,id:UUID(),startedAt:Date())
     }
 
@@ -549,10 +680,11 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         a.identity == b.identity && a.scramble == b.scramble && a.suffix == b.suffix && a.decode == b.decode
     }
 
-    private func acceptPlan(_ plan:BackgroundPlan,code:String,id:UUID,startedAt:Date,complete:Bool) throws {
+    private func acceptPlan(_ plan:BackgroundPlan,code:String,id:UUID,startedAt:Date,complete:Bool,preview:Bool = false) throws {
         guard let pages = plan.pages, Self.valid(pages), Set(pages.map(\.identity)).count == pages.count else {
             throw Issue("后台图片计划无效")
         }
+        let previous = job?.pages.count ?? 0
         if let existing = job {
             guard existing.id == id else { throw Issue("任务已变化") }
             // Partial plans are prefixes, never renumber already submitted pages.
@@ -565,11 +697,17 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
             }
             if pages.count > existing.pages.count { job?.pages.append(contentsOf:pages.dropFirst(existing.pages.count)) }
             job?.planComplete = complete
-            if complete { job?.plannedAt = Date() }
+            if complete {
+                job?.plannedAt = Date()
+                job?.albumSeconds = plan.albumSeconds
+                job?.firstChapterSeconds = plan.firstChapterSeconds
+            }
         } else {
             job = BackgroundJob(id:id,code:code,title:plan.title ?? "JM "+code,pages:pages,
-                                startedAt:startedAt,plannedAt:complete ? Date() : nil,planComplete:complete)
+                                startedAt:startedAt,plannedAt:complete ? Date() : nil,planComplete:complete,hybridMode:startingMode,
+                                albumSeconds:plan.albumSeconds,firstChapterSeconds:plan.firstChapterSeconds)
             storedBytes = 0
+            speed.reset(ProcessInfo.processInfo.systemUptime,0,0)
             performance = ""
             resetPreparation(allowed:true)
             automaticRecoveryAttempts = 0
@@ -577,9 +715,12 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
             automaticSaveAttempted = nil
             recoveryNeeded = false
         }
+        job?.previewOnly = preview
         guard !storageFailed else { throw Issue("无法持久化任务") }
         if job?.paused == true { return }
-        scheduleMissing(reset:false)
+        if complete && previous == pages.count {
+            _ = persist()
+        } else { scheduleMissing(reset:false,from:previous) }
         guard !storageFailed else { throw Issue("无法持久化任务") }
         if !complete { message = "已准备 \(pages.count) 页并提交下载，继续解析章节…" }
     }
@@ -587,17 +728,20 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     private func continuePlanning(_ code:String,id:UUID,startedAt:Date) {
         busy = true
         planning = true
+        if let job { startingMode = job.hybridMode }
         preparationCancelled = false
         message = "准备章节，已解析部分优先开始下载…"
         let directory = Self.folder(id)
         let chunks = directory.appendingPathComponent("plan-parts")
         let prefix = directory.appendingPathComponent("plan-prefix.json")
-        let initialPages = job?.pages
+        let initialPages = job?.previewOnly == true ? nil : job?.pages
+        let hybridPlan = startingMode != nil
         let planningStart = ProcessInfo.processInfo.systemUptime
         Task {
             defer {
                 busy = false
                 planning = false
+                releaseIfIdle()
                 publishProgress(immediate:true)
                 if !connected { connect(force:true) }
                 else { activate() }
@@ -611,40 +755,83 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                     if let initialPages { try JSONEncoder().encode(SavedPlanPrefix(pages:initialPages)).write(to:prefix,options:.atomic) }
                     else if fm.fileExists(atPath:prefix.path) { try fm.removeItem(at:prefix) }
                 }.value
-                if job?.id == id { job?.paused = false }
+                guard !preparationCancelled else { throw Issue("已取消准备") }
+                if job?.id == id {
+                    job?.paused = false
+                    speed.reset(ProcessInfo.processInfo.systemUptime,storedBytes,job?.sizes.count ?? 0)
+                    scheduleMissing(reset:true)
+                    guard !storageFailed else { throw Issue("无法保存续传任务") }
+                }
                 let worker = Task.detached(priority:.userInitiated) {
-                    let raw = PJRun(code,directory.path,-3)
+                    let raw = PJRun(code,directory.path,hybridPlan ? -4 : -3)
                     return try JSONDecoder().decode(BackgroundPlan.self,from:Data(raw.utf8))
                 }
                 let collector = Task {
                     var cursor = 0
-                    var gathered:[BackgroundPage] = []
+                    var received = 0
+                    var identities = Set<String>()
+                    var previewRead = !hybridPlan || job != nil
                     while !Task.isCancelled && !preparationCancelled && !storageFailed {
                         do {
                             let next = cursor
+                            let readPreview = !previewRead
                             // Drain contiguous completed chapters in one snapshot. Avoid
                             // validating, persisting and scheduling every prefix separately.
-                            let batch = try await Task.detached(priority:.userInitiated) { () -> [BackgroundPlan] in
+                            let incoming = try await Task.detached(priority:.userInitiated) { () -> (plans:[BackgroundPlan],preview:BackgroundPlan?) in
                                 var plans = [BackgroundPlan]()
                                 for offset in 0..<16 {
                                     let file = chunks.appendingPathComponent("\(next+offset).json")
                                     guard FileManager.default.fileExists(atPath:file.path) else { break }
                                     plans.append(try JSONDecoder().decode(BackgroundPlan.self,from:Data(contentsOf:file)))
                                 }
-                                return plans
+                                if readPreview && plans.isEmpty {
+                                    let file = chunks.appendingPathComponent("preview.json")
+                                    if FileManager.default.fileExists(atPath:file.path) {
+                                        let preview = try JSONDecoder().decode(BackgroundPlan.self,from:Data(contentsOf:file))
+                                        return ([],preview)
+                                    }
+                                }
+                                return (plans,nil)
                             }.value
                             guard !Task.isCancelled, !preparationCancelled else { return }
-                            if let chunk = batch.first {
+                            let batch = incoming.plans
+                            if let preview = incoming.preview {
+                                previewRead = true
+                                try acceptPlan(preview,code:code,id:id,startedAt:startedAt,complete:false,preview:true)
+                            } else if let chunk = batch.first {
+                                previewRead = true
+                                var added = [BackgroundPage]()
                                 for part in batch {
-                                    guard let pages = part.pages, !pages.isEmpty, pages.count <= 2000 - gathered.count else {
+                                    guard let pages = part.pages, Self.valid(pages),
+                                          pages.count <= 2000 - received - added.count,
+                                          pages.allSatisfy({ identities.insert($0.identity).inserted }) else {
                                         throw Issue("章节准备数据无效")
                                     }
-                                    gathered.append(contentsOf:pages)
+                                    added.append(contentsOf:pages)
                                 }
-                                try acceptPlan(BackgroundPlan(title:chunk.title,pages:gathered),code:code,id:id,startedAt:startedAt,complete:false)
+                                if let current = job {
+                                    guard current.id == id, !current.paused, received <= current.pages.count else {
+                                        throw Issue("任务已变化，已停止准备")
+                                    }
+                                    let overlap = min(added.count,current.pages.count - received)
+                                    for i in 0..<overlap where !Self.samePage(current.pages[received+i],added[i]) {
+                                        throw Issue("章节布局变化，已保留原任务")
+                                    }
+                                    if added.count > overlap {
+                                        self.job?.pages.append(contentsOf:added.dropFirst(overlap))
+                                        self.job?.previewOnly = false
+                                        scheduleMissing(reset:false,from:current.pages.count)
+                                        message = "已准备 \(received+added.count) 页，继续解析章节…"
+                                    } else if current.previewOnly == true && received + added.count == current.pages.count {
+                                        self.job?.previewOnly = false
+                                    }
+                                } else {
+                                    try acceptPlan(BackgroundPlan(title:chunk.title,pages:added),code:code,id:id,startedAt:startedAt,complete:false)
+                                }
+                                received += added.count
                                 cursor += batch.count
                             } else {
-                                try await Task.sleep(nanoseconds:cursor == 0 ? 50_000_000 : 150_000_000)
+                                try await Task.sleep(nanoseconds:cursor == 0 ? 25_000_000 : 150_000_000)
                             }
                         } catch is CancellationError { return }
                         catch {
@@ -666,7 +853,10 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 if let current = job, current.sizes.count == current.pages.count { job?.transferFinishedAt = current.transferFinishedAt ?? Date(); _ = persist() }
                 let elapsed = ProcessInfo.processInfo.systemUptime - planningStart
                 logger.info("Planning completed pages=\(self.job?.pages.count ?? 0) seconds=\(elapsed)")
-                message = String(format:"章节准备完成 · %.2f 秒，系统下载继续运行。",elapsed)
+                message = String(format:"章节准备完成 · %.2f 秒，继续下载。",elapsed)
+                if let album = plan.albumSeconds, let chapter = plan.firstChapterSeconds {
+                    message += String(format:" 作品 %.2f 秒 · 首章 %.2f 秒",album,chapter)
+                }
             } catch {
                 message = error.localizedDescription
                 if job == nil { try? FileManager.default.removeItem(at:directory) }
@@ -759,87 +949,101 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 let elapsed = ProcessInfo.processInfo.systemUptime - started
                 logger.info("Resume preparation seconds=\(elapsed) received=\(local.0.sizes.count) stale=\(stale.count)")
                 message = String(format:"已核对 %d 页 · 准备 %.2f 秒，续传缺页",local.0.sizes.count,elapsed)
+                speed.reset(ProcessInfo.processInfo.systemUptime,storedBytes,local.0.sizes.count)
                 scheduleMissing(reset:true)
             } catch { message = error.localizedDescription }
         }
     }
 
-    private func scheduleMissing(reset: Bool) {
+    private func scheduleMissing(reset: Bool, from lower: Int = 0) {
         guard let job, !job.paused else { return }
-        let missing = job.pages.indices.filter { job.sizes[$0] == nil && taskIDs[$0] == nil && !pendingSubmission.contains($0) }
+        let missing = (lower..<job.pages.count).filter {
+            job.sizes[$0] == nil && !window.hasOwner($0) && !pendingSubmission.contains($0)
+        }
         if reset {
             for index in missing {
                 self.job?.attempts[index] = 0
-                self.job?.failures.removeValue(forKey: index)
+                self.job?.failures.removeValue(forKey:index)
             }
         }
-        // An explicit resume resets failures even if the system session
-        // invalidated during preparation. Enqueue only after reconciliation.
         guard connected && !connecting else {
             recoveryNeeded = true
             _ = persist()
             return
         }
-        // Persist attempts once before starting the batch, including all task identities.
-        let indices = missing.filter { index in
-            (self.job?.attempts[index] ?? 0) < 3 && (reset || self.job?.failures[index] == nil || self.job?.failures[index] == "后台传输服务断开")
-        }
-        for index in indices { self.job?.attempts[index, default: 0] += 1 }
+        // Persist page identities before starting new transfers. Attempts are
+        // charged only on actual submission, never for backlog dropped by iOS.
         guard persist() else { return }
-        pendingSubmission.formUnion(IndexSet(indices))
+        for index in missing where (self.job?.attempts[index] ?? 0) < 3 {
+            let reason = self.job?.failures[index]
+            if reason == nil || reason == "后台传输服务断开" { window.submit(index) }
+        }
         pumpSubmission()
         publishProgress(immediate:true)
     }
-
     private func stopSubmission() {
         submissionPump?.cancel()
         submissionPump = nil
-        // These attempts were persisted but never submitted to URLSession.
-        for index in pendingSubmission {
-            let attempts = job?.attempts[index] ?? 1
-            job?.attempts[index] = max(0,attempts-1)
-        }
-        pendingSubmission.removeAll()
+        window.clearPending()
         publishProgress()
     }
-
     private func pumpSubmission() {
-        guard submissionPump == nil, !pendingSubmission.isEmpty else { return }
+        guard submissionPump == nil, !pendingSubmission.isEmpty, window.capacity > 0,
+              connected, !connecting, !storageFailed, job?.paused == false else { return }
         submissionPump = Task {
             while !Task.isCancelled, connected, !connecting, !storageFailed, job?.paused == false,
-                  !pendingSubmission.isEmpty {
-                let batch = Array(pendingSubmission.prefix(24))
+                  !pendingSubmission.isEmpty, window.capacity > 0 {
+                let batch = Array(pendingSubmission.prefix(window.capacity))
                 for index in batch {
-                    pendingSubmission.remove(index)
+                    window.skip(index)
                     enqueue(index)
                 }
-                // Let input, drawing and URLSession delegate callbacks run.
-                if !pendingSubmission.isEmpty { try? await Task.sleep(nanoseconds:5_000_000) }
+                if !pendingSubmission.isEmpty && window.capacity > 0 {
+                    try? await Task.sleep(nanoseconds:5_000_000)
+                }
             }
             guard !Task.isCancelled else { return }
             submissionPump = nil
-            publishProgress(immediate:true)
+            releaseIfIdle()
+            publishProgress()
             activate()
         }
     }
 
     private func enqueue(_ index: Int, delayed: Bool = false) {
-        guard connected, !connecting, let job, !job.paused, !storageFailed, job.sizes[index] == nil, taskIDs[index] == nil,
-              let url = URL(string: job.pages[index].url) else { return }
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        for (key,value) in job.pages[index].headers { request.setValue(value, forHTTPHeaderField: key) }
-        let task = session.downloadTask(with: request)
-        if index == 0, let start = job.startedAt {
-            let elapsed = Date().timeIntervalSince(start)
-            logger.info("Initial page submitted after seconds=\(elapsed)")
-        }
+        guard connected, !connecting, let job, !job.paused, !storageFailed, job.sizes[index] == nil,
+              !window.hasOwner(index), let url = URL(string:job.pages[index].url) else { return }
+        // earliestBeginDate is a system-session feature. Retries retain the old backoff.
+        let lane: TransferWindow.Lane = delayed ? .system : window.lane
+        let target = lane == .foreground && job.hybridMode == 16
+            ? ranking.requestURL(url,candidates:job.pages[index].hosts ?? [],index:index,now:ProcessInfo.processInfo.systemUptime)
+            : url
+        var request = URLRequest(url:target)
+        for (key,value) in job.pages[index].headers { request.setValue(value, forHTTPHeaderField:key) }
+        let task = (lane == .foreground ? directSession : session).downloadTask(with:request)
         task.taskDescription = "\(job.id.uuidString):\(index)"
-        if delayed { task.earliestBeginDate = Date().addingTimeInterval(3 * Double(job.attempts[index] ?? 1)) }
-        taskIDs[index] = task.taskIdentifier
-        active = taskIDs.count
+        let now = ProcessInfo.processInfo.systemUptime
+        guard window.claim(index,task.taskIdentifier,lane,now:now) else { task.cancel(); return }
+        self.job?.attempts[index,default:0] += 1
+        if delayed { task.earliestBeginDate = Date().addingTimeInterval(3 * Double(self.job?.attempts[index] ?? 1)) }
+        if job.firstSubmittedAt == nil {
+            self.job?.firstSubmittedAt = Date()
+            let elapsed = Date().timeIntervalSince(job.startedAt ?? Date())
+            logger.info("First request submitted seconds=\(elapsed) direct=\(lane == .foreground)")
+            speed.reset(now,storedBytes,job.sizes.count)
+        }
         task.resume()
         publishProgress()
+    }
+
+    private func owner(_ session: URLSession, _ task: URLSessionTask) -> (Int, TransferWindow.Lane)? {
+        guard let index = index(task) else { return nil }
+        let lane: TransferWindow.Lane
+        if session === sessionStorage { lane = .system }
+        else if session === directStorage { lane = .foreground }
+        else { return nil }
+        guard window.accepts(index,task.taskIdentifier,lane,reconciling:connecting || !connected) else { return nil }
+        return (index,lane)
     }
 
     private var discardRequested = false
@@ -874,7 +1078,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         if planning { preparationCancelled = true; PJCancel() }
         _ = persist()
         message = "正在暂停，已完成页面保留。"
-        session.getAllTasks { tasks in tasks.forEach { $0.cancel() } }
+        cancelOwnedTasks()
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
@@ -882,8 +1086,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                     totalBytesExpectedToWrite: Int64) {
         // The common progress callback needs no identifier parsing or book lookup.
         guard totalBytesWritten > Self.maxPage || totalBytesExpectedToWrite > Self.maxPage else { return }
-        guard sessionStorage === session, let index = index(downloadTask), job?.sizes[index] == nil,
-              ((connecting || !connected) && taskIDs[index] == nil) || taskIDs[index] == downloadTask.taskIdentifier else { return }
+        guard let (index,_) = owner(session,downloadTask), job?.sizes[index] == nil else { return }
         if job?.failures[index] != "单页超过 32 MB" {
             job?.failures[index] = "单页超过 32 MB"
             _ = persist()
@@ -892,8 +1095,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        guard sessionStorage === session, let index = index(downloadTask), let job, job.sizes[index] == nil, !storageFailed,
-              ((connecting || !connected) && taskIDs[index] == nil) || taskIDs[index] == downloadTask.taskIdentifier else { return }
+        guard let (index,_) = owner(session,downloadTask), let job, job.sizes[index] == nil, !storageFailed else { return }
         guard let response = downloadTask.response as? HTTPURLResponse,
               response.url?.scheme == "https", response.statusCode == 200 else {
             let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
@@ -936,24 +1138,29 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 }
             }
             if job.planComplete != false && self.job?.sizes.count == job.pages.count { self.job?.transferFinishedAt = now }
-            if let started = job.startedAt {
-                let seconds = max(0.01,now.timeIntervalSince(started))
-                performance = String(format: "%.2f MB/s · %.2f 页/秒 · %.1f 秒", Double(storedBytes)/seconds/1_000_000,
-                                     Double(self.job?.sizes.count ?? 0)/seconds,seconds)
+            performance = speed.sample(ProcessInfo.processInfo.systemUptime,storedBytes,self.job?.sizes.count ?? 0)
+            if let start = job.startedAt {
+                performance += String(format:" · 累计 %.1f 秒",now.timeIntervalSince(start))
             }
         } catch { self.job?.failures[index] = error.localizedDescription }
         persistProgress()
         activate()
     }
 
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        guard !firstMetrics, owner(session,task) != nil, let last = metrics.transactionMetrics.last else { return }
+        firstMetrics = true
+        let connect = last.connectEndDate.flatMap { end in last.connectStartDate.map { end.timeIntervalSince($0) } } ?? -1
+        let ttfb = last.responseStartDate.flatMap { end in last.requestStartDate.map { end.timeIntervalSince($0) } } ?? -1
+        logger.info("First transfer connect_s=\(connect) ttfb_s=\(ttfb) reused=\(last.isReusedConnection)")
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard sessionStorage === session else { return }
-        if connecting { completionsDuringConnect.insert(task.taskIdentifier) }
-        guard let index = index(task), let job else { return }
-        // Ignore a stale completion if a newer retry already owns this page.
-        if let current = taskIDs[index], current != task.taskIdentifier { return }
-        taskIDs.removeValue(forKey: index)
-        active = taskIDs.count
+        if sessionStorage === session && connecting { completionsDuringConnect.insert(task.taskIdentifier) }
+        guard let (index,lane) = owner(session,task), let job else { return }
+        if lane == .foreground { ranking.finished(index,size:job.sizes[index],now:ProcessInfo.processInfo.systemUptime) }
+        window.finish(index,task.taskIdentifier,lane,success:job.sizes[index] != nil,now:ProcessInfo.processInfo.systemUptime)
+        defer { pumpSubmission(); releaseIfIdle() }
         let candidate = retryable.remove(index) != nil
         let ns = error as NSError?
         let disconnected = ns?.domain == NSURLErrorDomain && ns?.code == NSURLErrorBackgroundSessionWasDisconnected
@@ -965,7 +1172,6 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
             else if job.failures[index] == nil { self.job?.failures[index] = error?.localizedDescription ?? "未保存图片" }
             if connected, !connecting, !disconnected, Self.shouldRetry(paused:job.paused,storageFailed:storageFailed,attempts:job.attempts[index] ?? 0,
                                 httpTransient:candidate,priorFailure:job.failures[index] != nil,error:error as NSError?) {
-                self.job?.attempts[index, default: 0] += 1
                 self.job?.failures.removeValue(forKey: index)
                 persistProgress()
                 enqueue(index, delayed: true)
@@ -1005,10 +1211,13 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 if let started = job.startedAt {
                     let total = max(0.01,Date().timeIntervalSince(started))
                     let planned = job.plannedAt ?? started
-                    let network = job.transferFinishedAt?.timeIntervalSince(planned) ?? 0
+                    let network = max(0,job.transferFinishedAt?.timeIntervalSince(job.firstSubmittedAt ?? started) ?? 0)
                     let first = job.firstPageAt?.timeIntervalSince(started) ?? 0
-                    performance = String(format: "%d 页 · 总 %.1f 秒 · 准备 %.1f 秒 · 首张 %.1f 秒 · 传输 %.1f 秒 · 提前还原 %.1f 秒 · 最终还原 %.1f 秒 · %.2f 页/秒",
+                    performance = String(format: "%d 页 · 总 %.1f 秒 · 准备 %.1f 秒 · 首张 %.1f 秒 · 传输跨度 %.1f 秒 · 提前还原 %.1f 秒 · 最终还原 %.1f 秒 · %.2f 页/秒",
                                          book.count,total,planned.timeIntervalSince(started),first,network,preparationSeconds,restoreSeconds,Double(book.count)/total)
+                    if let album = job.albumSeconds, let chapter = job.firstChapterSeconds {
+                        performance += String(format:" · 作品 %.2f 秒 · 首章 %.2f 秒",album,chapter)
+                    }
                     UserDefaults.standard.set(performance, forKey: "lastBackgroundSpeed")
                 }
                 // Publish before cleanup; if interrupted, restore() recognizes the committed book ID.
@@ -1352,7 +1561,10 @@ struct BackgroundJobControls: View {
             if let job = manager.job {
                 Text(job.title).font(.headline)
                 ProgressView(value: Double(job.sizes.count), total: Double(job.pages.count))
-                Text("已接收 \(job.sizes.count) / \(job.pages.count) 页 · \(manager.active) 个系统任务" + (job.planComplete == false ? " · 章节未全部解析" : ""))
+                Text("已接收 \(job.sizes.count) / \(job.pages.count) 页 · 系统 \(manager.systemCount) 个" + (job.planComplete == false ? " · 章节未全部解析" : ""))
+                if job.hybridMode != nil {
+                    Text("混合下载 · 前台 \(manager.foregroundCount) / \(manager.foregroundLimit) · 待分配 \(manager.queuedCount) 页").font(.footnote)
+                }
                 if manager.preparedCount > 0 || manager.preparingPage {
                     Text("已提前还原 \(manager.preparedCount) 页" + (manager.preparingPage ? " · 正在还原" : ""))
                         .font(.footnote)

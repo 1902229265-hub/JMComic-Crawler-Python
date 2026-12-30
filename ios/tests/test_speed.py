@@ -111,3 +111,51 @@ class ChapterTests(unittest.TestCase):
             with patch.object(engine._pocket,"dimensions",return_value=(1,1)) as check:
                 stub.save_page(image)
                 self.assertEqual(check.call_count,count)
+
+class HybridPlanning(unittest.TestCase):
+    def setUp(self):
+        case = fixture.BackgroundPlanTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        self.root = case.root
+        self.engine = case.pocket
+
+    def test_preview_is_only_a_prefix_and_never_a_completed_chapter(self):
+        parts = self.root/'plan-parts'
+        class Chapter(list):
+            photo_id = '1'
+        chapter = Chapter(fixture.page(1,n) for n in range(1,1965))
+        fixture.Option.client = fixture.Client([chapter])
+        original = self.engine._background_page
+        def interrupt(client,opt,image):
+            if image == chapter[16]:
+                raise OSError("disconnect")
+            return original(client,opt,image)
+        with patch.object(self.engine,'_background_page',side_effect=interrupt):
+            result=json.loads(self.engine.background_plan('1',str(self.root),-4))
+        self.assertIn('error',result)
+        self.assertFalse((parts/'0.json').exists())
+        preview=json.loads((parts/'preview.json').read_text())['pages']
+        self.assertEqual(len(preview),16)
+        # Only completed chunks may be fed to the saved prefix file.
+        result=json.loads(self.engine.background_plan('1',str(self.root),-4))
+        self.assertEqual(result['pages'][:16],preview)
+        self.assertEqual(len({p['identity'] for p in result['pages']}),1964)
+        self.assertEqual(json.loads((parts/'0.json').read_text())['pages'],result['pages'])
+        self.assertGreaterEqual(result['albumSeconds'],0)
+        self.assertGreaterEqual(result['firstChapterSeconds'],0)
+
+    def test_hybrid_resume_and_short_chapter(self):
+        class Chapter(list):
+            photo_id = '1'
+        first = Chapter(fixture.page(1,n) for n in range(1,13))
+        second = Chapter(fixture.page(2,n) for n in range(1,24))
+        second.photo_id = '2'
+        fixture.Option.client = fixture.Client([first,second])
+        result=json.loads(self.engine.background_plan('1',str(self.root),-4))
+        self.assertFalse((self.root/'plan-parts'/'preview.json').exists())
+        (self.root/'plan-prefix.json').write_bytes((self.root/'plan-parts'/'0.json').read_bytes())
+        fixture.Option.client = fixture.Client([first,second])
+        again=json.loads(self.engine.background_plan('1',str(self.root),-4))
+        self.assertEqual(result['pages'],again['pages'])
+        self.assertEqual(fixture.Option.client.checked,[second])

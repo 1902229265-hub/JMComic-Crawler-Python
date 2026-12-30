@@ -67,6 +67,16 @@ enum LocalEngine {
     }
     #if targetEnvironment(simulator)
     static func smoke() {
+        if ProcessInfo.processInfo.arguments.contains("--loopback-transfers") {
+            Task { @MainActor in
+                let file = FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0].appendingPathComponent("transfer-test.txt")
+                let status: String
+                do { status = "PASS" + (try await SimulatorTransfers.run()) }
+                catch { status = "FAIL \(error.localizedDescription)" }
+                try? status.write(to:file,atomically:true,encoding:.utf8)
+            }
+            return
+        }
         guard ProcessInfo.processInfo.arguments.contains("--pocket-smoke") else {return}
         Task.detached {
             let fm = FileManager.default
@@ -245,6 +255,7 @@ struct AddOnline: View {
     @State private var code = ""
     @ObservedObject private var background = BackgroundDownloads.shared
     @AppStorage("downloadInBackground") private var backgroundEnabled = true
+    @AppStorage("downloadHybrid") private var hybrid = true
     @AppStorage("downloadMode") private var mode = 0
     @AppStorage("lastSpeed") private var lastSpeed = ""
     @AppStorage("lastBackgroundSpeed") private var lastBackgroundSpeed = ""
@@ -296,10 +307,10 @@ struct AddOnline: View {
         guard background.job == nil, !background.busy else { return }
         editing = false
         // Legacy partials retain the original page mapping/resume directory.
-        // All new background-capable tasks use one persistent system transfer from the start.
+        // A job snapshots its mode. Legacy foreground partials never change owners.
         if backgroundEnabled && initial.isEmpty {
             status = ""
-            background.start(id)
+            background.start(id,hybridMode:hybrid ? mode : nil)
             return
         }
         started = ProcessInfo.processInfo.systemUptime
@@ -337,8 +348,11 @@ struct AddOnline: View {
                         .focused($editing).font(.title2.monospacedDigit()).disabled(job != nil)
                     if initial.isEmpty {
                         Toggle("允许后台下载",isOn:$backgroundEnabled).disabled(job != nil)
+                        if backgroundEnabled {
+                            Toggle("混合下载（前台加速）",isOn:$hybrid).disabled(job != nil)
+                        }
                     }
-                    if !backgroundEnabled || !initial.isEmpty {
+                    if !backgroundEnabled || hybrid || !initial.isEmpty {
                     Picker("下载并发",selection:$mode) {
                         Text("自动（推荐）").tag(0)
                         ForEach([2,4,8,12,16],id:\.self) { value in
@@ -359,7 +373,10 @@ struct AddOnline: View {
                         Text(status).font(.callout).textSelection(.enabled)
                     }
                 } footer: {
-                    Text(backgroundEnabled && initial.isEmpty ? "准备章节时请保持前台；提交后可锁屏或切换应用。" : "高速前台模式：保持应用在前台。")
+                    if backgroundEnabled && initial.isEmpty {
+                        Text(hybrid ? "前台高速下载，切到后台时把待下载页交给 iOS。关闭混合下载可使用原系统模式。" : "全程由 iOS 调度下载。")
+                        Text("请留在前台直到章节准备完成。锁屏或切后台后，系统可能延迟传输。")
+                    } else { Text("高速前台模式，请保持应用在前台。") }
                     Text("仅保存你有权下载的作品。")
                 }
                 if !background.message.isEmpty { Text(background.message).font(.callout) }

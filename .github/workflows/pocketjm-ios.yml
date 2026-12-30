@@ -1,7 +1,7 @@
 name: Pocket JM iOS
 on:
   push:
-    branches: [pocketjm-ios-1.10.1-import-speed]
+    branches: [pocketjm-ios-1.11.0-import-hybrid]
     paths: ["ios/**", ".github/workflows/pocketjm-ios.yml"]
   workflow_dispatch:
 permissions:
@@ -46,7 +46,7 @@ jobs:
   ipa:
     needs: models
     runs-on: macos-26-intel
-    timeout-minutes: 55
+    timeout-minutes: 75
     defaults:
       run:
         working-directory: ios
@@ -68,6 +68,9 @@ jobs:
         run: |
           swiftc -parse-as-library -D ROUTE_TEST PocketJM/Routes.swift -o "$RUNNER_TEMP/routes"
           "$RUNNER_TEMP/routes"
+          swiftc -parse-as-library PocketJM/TransferWindow.swift tests/TransferWindowTests.swift -o "$RUNNER_TEMP/window"
+          "$RUNNER_TEMP/window"
+          python3 tests/verify_documents.py PocketJM-Info.plist
           if grep -F "站点首页" PocketJM/Source.swift; then exit 1; fi
       - name: Prepare repository engine and BeeWare CPython
         run: |
@@ -151,10 +154,6 @@ jobs:
           ID=$(xcrun simctl list devices available -j | python3 -c 'import sys,json;print(next(d["udid"] for k,v in sorted(json.load(sys.stdin)["devices"].items(),reverse=True) if "iOS" in k for d in v if d["name"].startswith("iPhone")))')
           echo "SIM_ID=$ID" >> "$GITHUB_ENV"
           xcrun simctl boot "$ID" || xcrun simctl bootstatus "$ID" -b
-      - name: Build for physical iPhone
-        run: |
-          set -eo pipefail
-          xcodebuild -project PocketJM.xcodeproj -scheme PocketJM -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee build.log
       - name: Run offline CPython integration on iOS
         run: |
           set -eo pipefail
@@ -187,11 +186,19 @@ jobs:
           xcodebuild -project PocketJM.xcodeproj -scheme PocketJM -configuration Debug -destination "id=$SIM_ID" -derivedDataPath sim -parallel-testing-enabled NO -only-testing:PickerUITests ONLY_ACTIVE_ARCH=YES test | tee picker-test.log
           grep -E 'testOpenCancelAndReopenPicker.*passed' picker-test.log
           grep -E 'testSelectExportedBooksAndReopenShelf.*passed' picker-test.log
+      - name: Verify both transports and 10 handoffs on local HTTPS
+        run: bash tests/run_transfers.sh
+      - name: Build for physical iPhone
+        run: |
+          set -eo pipefail
+          xcodebuild -project PocketJM.xcodeproj -scheme PocketJM -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee build.log
       - name: Verify and package
         run: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/PocketJM.app Payload/
           test -f Payload/PocketJM.app/Embedded/jmcomic/api.py
+          cmp Engine/pocket.py Payload/PocketJM.app/Embedded/pocket.py
+          test "$(plutil -extract CFBundleVersion raw Payload/PocketJM.app/Info.plist)" = 20
           test -f Payload/PocketJM.app/Frameworks/Python.framework/Python
           test -d Payload/PocketJM.app/python/lib/python3.13
           test -f Payload/PocketJM.app/PocketLite.onnx
@@ -201,13 +208,13 @@ jobs:
           plutil -lint Payload/PocketJM.app/Info.plist
           python3 tests/verify_documents.py Payload/PocketJM.app/Info.plist
           lipo Payload/PocketJM.app/PocketJM -verify_arch arm64
-          test "$(plutil -extract CFBundleShortVersionString raw Payload/PocketJM.app/Info.plist)" = 1.10.1
-          ditto -c -k --keepParent Payload PocketJM-1.10.1-unsigned.ipa
-          unzip -tq PocketJM-1.10.1-unsigned.ipa
-          shasum -a 256 PocketJM-1.10.1-unsigned.ipa
+          test "$(plutil -extract CFBundleShortVersionString raw Payload/PocketJM.app/Info.plist)" = 1.11.0
+          ditto -c -k --keepParent Payload PocketJM-1.11.0-unsigned.ipa
+          unzip -tq PocketJM-1.11.0-unsigned.ipa
+          shasum -a 256 PocketJM-1.11.0-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: PocketJM-1.10.1-Candidate
-          path: ios/PocketJM-1.10.1-unsigned.ipa
+          name: PocketJM-1.11.0-Candidate
+          path: ios/PocketJM-1.11.0-unsigned.ipa
           if-no-files-found: error
           retention-days: 14
