@@ -165,10 +165,10 @@ jobs:
           xcrun simctl uninstall "$SIM_ID" app.pocketjm.reader
       - name: Run offline planning and transfer checks
         run: |
-          python3 -m unittest discover -s ios/tests -v
-          python3 ios/tests/benchmark_chapters.py
-          python3 ios/tests/benchmark_download_io.py
-          python3 ios/tests/benchmark_manifest.py
+          python3 -m unittest discover -s tests -v
+          python3 tests/benchmark_chapters.py
+          python3 tests/benchmark_download_io.py
+          python3 tests/benchmark_manifest.py
       - name: Test automatic route selection
         run: |
           swiftc -parse-as-library -D ROUTE_TEST PocketJM/Routes.swift -o "$RUNNER_TEMP/routes"
