@@ -17,12 +17,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Run offline planning and transfer checks
-        run: |
-          python -m unittest discover -s ios/tests -v
-          python ios/tests/benchmark_chapters.py
-          python ios/tests/benchmark_download_io.py
-          python ios/tests/benchmark_manifest.py
       - run: |
           python -m pip install --only-binary=:all: numpy==2.3.5 onnx==1.20.1
           mkdir weights
@@ -64,14 +58,6 @@ jobs:
           sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
           xcodebuild -version
           xcodebuild -version -sdk iphoneos
-      - name: Test automatic route selection
-        run: |
-          swiftc -parse-as-library -D ROUTE_TEST PocketJM/Routes.swift -o "$RUNNER_TEMP/routes"
-          "$RUNNER_TEMP/routes"
-          swiftc -parse-as-library PocketJM/TransferWindow.swift tests/TransferWindowTests.swift -o "$RUNNER_TEMP/window"
-          "$RUNNER_TEMP/window"
-          python3 tests/verify_documents.py PocketJM-Info.plist
-          if grep -F "站点首页" PocketJM/Source.swift; then exit 1; fi
       - name: Prepare repository engine and BeeWare CPython
         run: |
           set -eo pipefail
@@ -154,6 +140,29 @@ jobs:
           ID=$(xcrun simctl list devices available -j | python3 -c 'import sys,json;print(next(d["udid"] for k,v in sorted(json.load(sys.stdin)["devices"].items(),reverse=True) if "iOS" in k for d in v if d["name"].startswith("iPhone")))')
           echo "SIM_ID=$ID" >> "$GITHUB_ENV"
           xcrun simctl boot "$ID" || xcrun simctl bootstatus "$ID" -b
+      - name: Gate on real CBZ ZIP PDF selection and relaunch alone
+        id: picker_gate
+        run: |
+          set -eo pipefail
+          xcrun simctl bootstatus "$SIM_ID" -b
+          xcodebuild -project PocketJM.xcodeproj -scheme PocketJM -configuration Debug -destination "id=$SIM_ID" -derivedDataPath sim -parallel-testing-enabled NO -only-testing:PickerUITests/PickerUITests/testSelectExportedBooksAndReopenShelf -resultBundlePath PickerGate.xcresult ONLY_ACTIVE_ARCH=YES test | tee picker-gate.log
+          grep -E 'testSelectExportedBooksAndReopenShelf.*passed' picker-gate.log
+          # Fresh shelf for the full suite on this ephemeral GitHub simulator.
+          xcrun simctl uninstall "$SIM_ID" app.pocketjm.reader
+      - name: Run offline planning and transfer checks
+        run: |
+          python3 -m unittest discover -s ios/tests -v
+          python3 ios/tests/benchmark_chapters.py
+          python3 ios/tests/benchmark_download_io.py
+          python3 ios/tests/benchmark_manifest.py
+      - name: Test automatic route selection
+        run: |
+          swiftc -parse-as-library -D ROUTE_TEST PocketJM/Routes.swift -o "$RUNNER_TEMP/routes"
+          "$RUNNER_TEMP/routes"
+          swiftc -parse-as-library PocketJM/TransferWindow.swift tests/TransferWindowTests.swift -o "$RUNNER_TEMP/window"
+          "$RUNNER_TEMP/window"
+          python3 tests/verify_documents.py PocketJM-Info.plist
+          if grep -F "站点首页" PocketJM/Source.swift; then exit 1; fi
       - name: Run offline CPython integration on iOS
         run: |
           set -eo pipefail
@@ -180,12 +189,25 @@ jobs:
             echo
           done
       - name: Select exported CBZ ZIP PDF with system picker and verify persistent shelf
+        id: picker_suite
         run: |
           set -eo pipefail
           xcrun simctl terminate "$SIM_ID" app.pocketjm.reader || true
-          xcodebuild -project PocketJM.xcodeproj -scheme PocketJM -configuration Debug -destination "id=$SIM_ID" -derivedDataPath sim -parallel-testing-enabled NO -only-testing:PickerUITests ONLY_ACTIVE_ARCH=YES test | tee picker-test.log
+          xcodebuild -project PocketJM.xcodeproj -scheme PocketJM -configuration Debug -destination "id=$SIM_ID" -derivedDataPath sim -parallel-testing-enabled NO -only-testing:PickerUITests -resultBundlePath PickerSuite.xcresult ONLY_ACTIVE_ARCH=YES test | tee picker-test.log
           grep -E 'testOpenCancelAndReopenPicker.*passed' picker-test.log
           grep -E 'testSelectExportedBooksAndReopenShelf.*passed' picker-test.log
+      - name: Keep failed picker screenshots, hierarchy and test logs
+        if: failure() && (steps.picker_gate.outcome == 'failure' || steps.picker_suite.outcome == 'failure')
+        uses: actions/upload-artifact@v4
+        with:
+          name: Picker-failure-${{ github.run_attempt }}
+          path: |
+            ios/PickerGate.xcresult
+            ios/PickerSuite.xcresult
+            ios/picker-gate.log
+            ios/picker-test.log
+          include-hidden-files: true
+          retention-days: 7
       - name: Verify both transports and 10 handoffs on local HTTPS
         run: bash tests/run_transfers.sh
       - name: Build for physical iPhone
