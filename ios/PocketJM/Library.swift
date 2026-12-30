@@ -67,11 +67,26 @@ struct Book: Identifiable, Codable {
         while name.utf8.count > 180 { name.removeLast() }
         return name.isEmpty ? "PocketJM" : name
     }
-    func imageArchive(cbz: Bool) throws -> URL {
+    // Reject unreadable or oversized input before creating even a temporary export.
+    func checkExport() throws {
         guard count > 0, pendingCode == nil, missing?.isEmpty != false else {
             throw Issue("请先补齐缺页再导出漫画")
         }
-        guard count <= Shelf.maxPages else { throw Issue("页数超过可导入上限（2000 页）") }
+        guard count <= Shelf.maxPages else { throw Issue("超过可导回上限（2000 页），已停止导出") }
+        var total = 0
+        for i in 0..<count {
+            try Task.checkCancellation()
+            guard let size = try? page(i).resourceValues(forKeys:[.fileSizeKey]).fileSize, size > 0 else {
+                throw Issue("第 \(i+1) 页缺失或无法读取，已停止导出")
+            }
+            guard size <= Shelf.maxPage, total <= Shelf.maxTotal - size else {
+                throw Issue("超过可导回上限（单页 32 MiB、全书 1 GiB），已停止导出")
+            }
+            total += size
+        }
+    }
+    func imageArchive(cbz: Bool) throws -> URL {
+        try checkExport()
         let fm = FileManager.default
         let directory = fm.temporaryDirectory.appendingPathComponent("PocketJM-Export", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -106,7 +121,9 @@ struct Book: Identifiable, Codable {
             let manifest = ComicManifest(version: 1, title: title, pages: pages)
             let manifestURL = directory.appendingPathComponent(ComicManifest.filename)
             defer { try? fm.removeItem(at: manifestURL) }
-            try JSONEncoder().encode(manifest).write(to: manifestURL, options: .atomic)
+            let payload = try JSONEncoder().encode(manifest)
+            guard payload.count <= Shelf.maxManifest else { throw Issue("漫画元数据超过 1 MiB，无法导回") }
+            try payload.write(to: manifestURL, options: .atomic)
             try archive.addEntry(with: ComicManifest.filename, fileURL: manifestURL, compressionMethod: .none)
             return url
         } catch {
@@ -115,7 +132,7 @@ struct Book: Identifiable, Codable {
         }
     }
     func pdf() throws -> URL {
-        guard count > 0, pendingCode == nil, missing?.isEmpty != false else { throw Issue("请先补齐缺页再导出 PDF") }
+        try checkExport()
         let fm = FileManager.default
         let directory = fm.temporaryDirectory.appendingPathComponent("PocketJM-Export",isDirectory:true)
             .appendingPathComponent(UUID().uuidString,isDirectory:true)
@@ -134,7 +151,17 @@ struct Book: Identifiable, Codable {
                     }
                 }
             }
-            guard !failed, CGPDFDocument(url as CFURL)?.numberOfPages == count else { throw Issue("有页面缺失或 PDF 无法读取，已停止导出") }
+            guard !failed, let document = CGPDFDocument(url as CFURL), document.numberOfPages == count else { throw Issue("有页面缺失或 PDF 无法读取，已停止导出") }
+            // PDF is re-rasterized on import. Its compressed size cannot predict the JPEG budget.
+            var total = 0
+            for number in 1...count {
+                try Task.checkCancellation()
+                let bytes = try autoreleasepool { try Shelf.renderPDF(document, number).count }
+                guard bytes > 0, bytes <= Shelf.maxPage, total <= Shelf.maxTotal - bytes else {
+                    throw Issue("PDF 导回时超过单页 32 MiB 或全书 1 GiB，已停止分享。请改用 CBZ 或 ZIP。")
+                }
+                total += bytes
+            }
             return url
         } catch {
             try? fm.removeItem(at:directory)
@@ -163,7 +190,7 @@ enum Shelf {
     static let maxPages = 2000
     static let maxPage = 32 * 1024 * 1024
     static let maxTotal = 1024 * 1024 * 1024
-    private static let maxManifest = 1024 * 1024
+    fileprivate static let maxManifest = 1024 * 1024
     private static let importLock = NSLock()
 
     private static func isImage(_ path: String) -> Bool {
@@ -315,27 +342,31 @@ enum Shelf {
         return try importPages(paths:paths,manifest:nil,
                                fallbackTitle:title ?? url.deletingPathExtension().lastPathComponent,
                                allowDuplicate:allowDuplicate) { path in
-            guard let index = Int(path.prefix(5)), let page = document.page(at:index) else { throw Issue("PDF 缺页") }
-            let box = page.getBoxRect(.mediaBox)
-            guard box.width.isFinite, box.height.isFinite, box.width > 0, box.height > 0 else { throw Issue("PDF 页面尺寸无效") }
-            let rotated = abs(page.rotationAngle) % 180 != 0
-            let width = rotated ? box.height : box.width
-            let height = rotated ? box.width : box.height
-            let scale = min(2,2400 / max(width,height))
-            let size = CGSize(width:max(1,ceil(width*scale)),height:max(1,ceil(height*scale)))
-            let format = UIGraphicsImageRendererFormat()
-            format.scale = 1
-            format.opaque = true
-            return UIGraphicsImageRenderer(size:size,format:format).jpegData(withCompressionQuality:0.92) { renderer in
-                let ctx = renderer.cgContext
-                let rect = CGRect(origin:.zero,size:size)
-                ctx.setFillColor(UIColor.white.cgColor)
-                ctx.fill(rect)
-                ctx.translateBy(x:0,y:size.height)
-                ctx.scaleBy(x:1,y:-1)
-                ctx.concatenate(page.getDrawingTransform(.mediaBox,rect:rect,rotate:0,preserveAspectRatio:true))
-                ctx.drawPDFPage(page)
-            }
+            guard let index = Int(path.prefix(5)) else { throw Issue("PDF 缺页") }
+            return try renderPDF(document, index)
+        }
+    }
+    fileprivate static func renderPDF(_ document: CGPDFDocument, _ number: Int) throws -> Data {
+        guard let page = document.page(at:number) else { throw Issue("PDF 缺页") }
+        let box = page.getBoxRect(.mediaBox)
+        guard box.width.isFinite, box.height.isFinite, box.width > 0, box.height > 0 else { throw Issue("PDF 页面尺寸无效") }
+        let rotated = abs(page.rotationAngle) % 180 != 0
+        let width = rotated ? box.height : box.width
+        let height = rotated ? box.width : box.height
+        let scale = min(2,2400 / max(width,height))
+        let size = CGSize(width:max(1,ceil(width*scale)),height:max(1,ceil(height*scale)))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        return UIGraphicsImageRenderer(size:size,format:format).jpegData(withCompressionQuality:0.92) { renderer in
+            let ctx = renderer.cgContext
+            let rect = CGRect(origin:.zero,size:size)
+            ctx.setFillColor(UIColor.white.cgColor)
+            ctx.fill(rect)
+            ctx.translateBy(x:0,y:size.height)
+            ctx.scaleBy(x:1,y:-1)
+            ctx.concatenate(page.getDrawingTransform(.mediaBox,rect:rect,rotate:0,preserveAspectRatio:true))
+            ctx.drawPDFPage(page)
         }
     }
     private static func importDirectory(_ url: URL, allowDuplicate: Bool) throws -> Book {

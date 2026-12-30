@@ -24,6 +24,9 @@ struct ComicPicker: UIViewControllerRepresentable {
         let types: [UTType] = kind == .folder ? [.folder] : [.item]
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: false)
         picker.allowsMultipleSelection = false
+        #if targetEnvironment(simulator)
+        if kind == .file, let directory = PickerFixtures.directory { picker.directoryURL = directory }
+        #endif
         picker.delegate = delegate
         return picker
     }

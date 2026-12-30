@@ -31,6 +31,18 @@ struct Share: UIViewControllerRepresentable {
     func makeUIViewController(context:Context) -> UIActivityViewController { UIActivityViewController(activityItems:[url],applicationActivities:nil) }
     func updateUIViewController(_ uiViewController:UIActivityViewController,context:Context) {}
 }
+// Keep a provider grant alive even while a previous import or export finishes.
+// Shelf.importFile balances its own, shorter read scope and coordinates the actual read.
+private final class IncomingComic {
+    let url: URL
+    private let granted: Bool
+    init(_ url: URL) {
+        self.url = url
+        granted = url.startAccessingSecurityScopedResource()
+    }
+    deinit { if granted { url.stopAccessingSecurityScopedResource() } }
+}
+
 struct Home: View {
     @ObservedObject private var background = BackgroundDownloads.shared
     @Environment(\.scenePhase) private var scenePhase
@@ -41,8 +53,9 @@ struct Home: View {
     @State private var removing: Book?
     @State private var file: SharedFile?
     @State private var selection: ComicSelection?
-    @State private var pendingImport: Result<URL, Error>?
+    @State private var incoming: [IncomingComic] = []
     @State private var importStatus = ""
+    @State private var showNotice = false
     @State private var importTask: Task<Book,Error>?
     @State private var resumeCode = ""
     @State private var online = false
@@ -63,31 +76,54 @@ struct Home: View {
             }
         }
     }
-    // Present alerts only after UIKit has finished dismissing the picker.
-    private func beginImport() {
-        guard let result = pendingImport else { return }
-        pendingImport = nil
+    @MainActor private func receive(_ result: Result<URL, Error>) {
         do {
             let url = try result.get()
-            working = "正在读取并校验漫画…"
-            let task = Task.detached(priority:.userInitiated) { try Shelf.importFile(url) }
-            importTask = task
-            Task { @MainActor in
-                defer { working = ""; importTask = nil }
-                do {
-                    let book = try await task.value
-                    importStatus = "已导入「\(book.title)」· \(book.count) 页"
-                    reloadBooks()
-                } catch is CancellationError { importStatus = "已取消导入" }
-                catch { importStatus = "导入失败：" + error.localizedDescription; errorText = importStatus }
+            guard url.isFileURL else { throw Issue("仅支持本机或「文件」提供的文档") }
+            guard incoming.count < 8 else { throw Issue("导入队列已满，请稍后再试") }
+            incoming.append(IncomingComic(url))
+            if !working.isEmpty { importStatus = "已加入导入队列 · \(incoming.count) 个待处理" }
+            beginImport()
+        } catch {
+            importStatus = "导入失败：" + error.localizedDescription
+            errorText = importStatus
+        }
+    }
+    @MainActor private func beginImport() {
+        guard working.isEmpty, importTask == nil, !incoming.isEmpty else { return }
+        let entry = incoming.removeFirst()
+        importStatus = "正在读取「\(entry.url.lastPathComponent)」…"
+        working = "正在读取并校验漫画…"
+        let task = Task.detached(priority:.userInitiated) { try Shelf.importFile(entry.url) }
+        importTask = task
+        Task { @MainActor in
+            defer {
+                importTask = nil
+                working = ""
+                beginImport()
             }
-        } catch { errorText = error.localizedDescription }
+            do {
+                let book = try await task.value
+                importStatus = "已导入「\(book.title)」· \(book.count) 页"
+                reloadBooks()
+            } catch is CancellationError { importStatus = "已取消导入" }
+            catch {
+                importStatus = "导入失败：" + error.localizedDescription
+                errorText = importStatus
+            }
+        }
+    }
+    @ViewBuilder private var incomingNotice: some View {
+        if showNotice && !importStatus.isEmpty {
+            Text(importStatus).font(.callout).padding(10).background(.regularMaterial,in:Capsule())
+                .allowsHitTesting(false)
+        }
     }
     enum ExportFormat { case pdf, zip, cbz }
     func export(_ b:Book, format: ExportFormat = .pdf) {
         working = format == .pdf ? "生成 PDF…" : "打包漫画原图…"
         Task {
-            defer { working = "" }
+            defer { working = ""; beginImport() }
             do {
                 let url = try await Task.detached {
                     if format != .pdf { return try b.imageArchive(cbz: format == .cbz) }
@@ -101,7 +137,7 @@ struct Home: View {
         HStack(spacing:14) {
             PageView(book:b,index:0,cover:true).frame(width:76,height:106).clipShape(RoundedRectangle(cornerRadius:8)).onTapGesture { opened = b }
             VStack(alignment:.leading,spacing:9) {
-                Text(b.title).font(.headline).lineLimit(2)
+                Text(b.title).font(.headline).lineLimit(2).accessibilityIdentifier("book." + b.title)
                 Text("第 \(UserDefaults.standard.integer(forKey:b.key)+1) 页 / 共 \(b.count) 页").font(.caption).foregroundStyle(.secondary)
                 if let code = b.pendingCode {
                     Text(b.warning ?? "有缺页").foregroundStyle(.orange).font(.caption)
@@ -143,7 +179,7 @@ struct Home: View {
                         Button { catalog = true } label: {
                             Label("授权目录 / 链接导入",systemImage:"link")
                         }.buttonStyle(.bordered).tint(.white)
-                        if !importStatus.isEmpty { Text(importStatus).font(.callout).foregroundStyle(.white) }
+                        if !importStatus.isEmpty { Text(importStatus).font(.callout).foregroundStyle(.white).accessibilityIdentifier("import.status") }
                     }.padding(.vertical,10)
                 }.listRowBackground(Color(red:0.07,green:0.25,blue:0.22))
                 Section("本机书架 · \(books.count)") {
@@ -162,20 +198,38 @@ struct Home: View {
                 }
             }
         }.preferredColorScheme(night ? .dark : nil)
-        .sheet(item:$selection,onDismiss:beginImport) { kind in
-            ComicPicker(kind:kind) { result in
-                pendingImport = result
-                selection = nil
+        .onOpenURL { url in
+            showNotice = opened != nil || online || catalog
+            receive(.success(url))
+        }
+        .onChange(of: importStatus) { status in
+            guard showNotice else { return }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                if importStatus == status { showNotice = false }
             }
         }
-        .fullScreenCover(item:$opened,onDismiss:{ revision += 1 }) { Reader(book:$0) }
+        .sheet(item:$selection) { kind in
+            ComicPicker(kind:kind) { result in
+                selection = nil
+                // UIKit can dismiss the sheet before delivering the delegate callback.
+                if let result { receive(result) }
+            }
+        }
+        .fullScreenCover(item:$opened,onDismiss:{ revision += 1 }) { Reader(book:$0).overlay(alignment:.top) { incomingNotice } }
         .onChange(of: scenePhase) { phase in
             if phase == .active { background.foreground(); reloadBooks() }
         }
-        .task { reloadBooks() }
+        .task {
+            #if targetEnvironment(simulator)
+            do { try PickerFixtures.prepareIfRequested() }
+            catch { errorText = error.localizedDescription }
+            #endif
+            reloadBooks()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .pocketDownloadCommitted)) { _ in reloadBooks() }
-        .sheet(isPresented:$catalog) { AuthorizedCatalogView() }
-        .sheet(isPresented:$online) { AddOnline(initial:resumeCode) { _ in reloadBooks() } }
+        .sheet(isPresented:$catalog) { AuthorizedCatalogView().overlay(alignment:.bottom) { incomingNotice } }
+        .sheet(isPresented:$online) { AddOnline(initial:resumeCode) { _ in reloadBooks() }.overlay(alignment:.bottom) { incomingNotice } }
         .sheet(item:$file) { item in
             Share(url:item.url)
         }
@@ -185,7 +239,7 @@ struct Home: View {
                 working = "删除本机副本…"
                 shelfRevision += 1
                 Task {
-                    defer { working = "" }
+                    defer { working = ""; beginImport() }
                     do {
                         try await Task.detached(priority:.utility) {
                             try FileManager.default.removeItem(at:b.folder)

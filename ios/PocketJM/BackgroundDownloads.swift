@@ -1229,6 +1229,14 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         let recovered = try scanReceived(job)
         guard recovered.count == pages.count,
               try restorePage(job,index:0,book:book,budget:Self.maxTotal) > 0 else { throw Issue("Restored page without raw not recovered") }
+        var oversized = book
+        oversized.count = Shelf.maxPages + 1
+        for format in ["zip","cbz","pdf"] {
+            do {
+                _ = try (format == "pdf" ? oversized.pdf() : oversized.imageArchive(cbz:format == "cbz"))
+                throw Issue("Export limit bypassed")
+            } catch let error as Issue where error.message.contains("2000") { }
+        }
         let pdf = try book.pdf()
         defer { try? fm.removeItem(at:pdf.deletingLastPathComponent()) }
         guard pdf.deletingPathExtension().lastPathComponent == book.title,

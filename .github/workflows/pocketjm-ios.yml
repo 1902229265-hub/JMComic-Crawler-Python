@@ -180,12 +180,13 @@ jobs:
             cat "$folder/Documents/smoke.txt"
             echo
           done
-      - name: Test bookshelf file and folder picker presentation
+      - name: Select exported CBZ ZIP PDF with system picker and verify persistent shelf
         run: |
           set -eo pipefail
           xcrun simctl terminate "$SIM_ID" app.pocketjm.reader || true
           xcodebuild -project PocketJM.xcodeproj -scheme PocketJM -configuration Debug -destination "id=$SIM_ID" -derivedDataPath sim -parallel-testing-enabled NO -only-testing:PickerUITests ONLY_ACTIVE_ARCH=YES test | tee picker-test.log
           grep -E 'testOpenCancelAndReopenPicker.*passed' picker-test.log
+          grep -E 'testSelectExportedBooksAndReopenShelf.*passed' picker-test.log
       - name: Verify and package
         run: |
           mkdir -p Payload
@@ -198,6 +199,7 @@ jobs:
             test -s "Payload/PocketJM.app/$asset"
           done
           plutil -lint Payload/PocketJM.app/Info.plist
+          python3 tests/verify_documents.py Payload/PocketJM.app/Info.plist
           lipo Payload/PocketJM.app/PocketJM -verify_arch arm64
           test "$(plutil -extract CFBundleShortVersionString raw Payload/PocketJM.app/Info.plist)" = 1.10.1
           ditto -c -k --keepParent Payload PocketJM-1.10.1-unsigned.ipa
