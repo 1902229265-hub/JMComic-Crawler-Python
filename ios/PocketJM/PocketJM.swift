@@ -71,11 +71,10 @@ struct Home: View {
     @State private var catalog = false
     @State private var books:[Book] = []
     @State private var shelfRevision = 0
-    @State private var opened: Book?
+    @State private var path: [ShelfRoute] = []
     @State private var more = false
     @State private var filter: ShelfFilter = .all
     @State private var loaded = false
-    @State private var choosingExport = false
     @State private var downloadLog = false
     @State private var removing: Book?
     @State private var file: SharedFile?
@@ -273,7 +272,7 @@ struct Home: View {
             }
             ShelfGrid(books: books, loaded: loaded, revision: revision, filter: filter,
                       showAll: { filter = .all }, showMore: { more = true },
-                      open: { opened = $0 })
+                      open: { path.append(.detail($0.id)) })
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             ShelfDock(shelf: { filter = .all }, search: { catalog = true },
@@ -285,17 +284,44 @@ struct Home: View {
             if more {
                 ShelfMore(canExport: !books.isEmpty, night: $night, close: { more = false },
                           file: { choose(.file) }, folder: { choose(.folder) },
-                          catalog: { catalog = true }, export: { choosingExport = true },
+                          catalog: { catalog = true }, export: { path.append(.export) },
                           imports: { showingDiagnostics = true }, downloads: { downloadLog = true })
             }
         }
         .toolbar(.hidden, for: .navigationBar)
     }
+    @ViewBuilder private func destination(_ route: ShelfRoute) -> some View {
+        switch route {
+        case .export:
+            ExportBookList(books: books, export: export)
+        case .detail(let id):
+            if let book = books.first(where: { $0.id == id }) {
+                BookDetail(book: book, read: { start in path.append(.read(id, start)) },
+                           export: export, remove: { removing = book },
+                           resume: { code in resumeCode = code; online = true })
+            } else { unavailableBook }
+        case .read(let id, let start):
+            if let book = books.first(where: { $0.id == id }) {
+                Reader(book: book, initialPage: start).toolbar(.hidden, for: .navigationBar)
+            } else { unavailableBook }
+        }
+    }
+
+    private var unavailableBook: some View {
+        VStack(spacing: 18) {
+            Text("书架内容已更新，请重新打开漫画。")
+            Button("返回书架") { path.removeAll() }
+        }
+    }
+
     var body: some View {
-        NavigationStack {
-            shelf.navigationDestination(isPresented: $choosingExport) {
-                ExportBookList(books: books, export: export).overlay(alignment: .top) { incomingNotice }
+        NavigationStack(path: $path) {
+            shelf.navigationDestination(for: ShelfRoute.self) { route in
+                destination(route).overlay(alignment: .top) { incomingNotice }
             }
+        }
+        .onChange(of: path) { routes in
+            if routes.isEmpty { revision += 1 }
         }
         .disabled(!working.isEmpty)
         .overlay {
@@ -316,7 +342,7 @@ struct Home: View {
         .onOpenURL { url in
             let id = UUID()
             diagnostics.record(id, "外部打开或「文件」共享 · 已收到 onOpenURL 回调")
-            showNotice = opened != nil || online || catalog || showingDiagnostics || downloadLog || choosingExport
+            showNotice = !path.isEmpty || online || catalog || showingDiagnostics || downloadLog
             receive(.success(url), id: id)
         }
         .onChange(of: importStatus) { status in
@@ -335,7 +361,6 @@ struct Home: View {
             PickerDiagnosticsView(diagnostics: diagnostics, copyFiles: $copyFiles, compatibility: $compatibleTypes)
                 .overlay(alignment: .bottom) { incomingNotice }
         }
-        .fullScreenCover(item:$opened,onDismiss:{ revision += 1 }) { Reader(book:$0).overlay(alignment:.top) { incomingNotice } }
         .onChange(of: scenePhase) { phase in
             if phase == .active { background.foreground(); reloadBooks() }
             else if phase == .background { background.enteredBackground() }
@@ -349,7 +374,11 @@ struct Home: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .pocketDownloadCommitted)) { _ in reloadBooks() }
         .sheet(isPresented:$catalog) { AuthorizedCatalogView().overlay(alignment:.bottom) { incomingNotice } }
-        .sheet(isPresented:$online) { AddOnline(initial:resumeCode) { _ in reloadBooks() }.overlay(alignment:.bottom) { incomingNotice } }
+        .sheet(isPresented:$online) { AddOnline(initial:resumeCode) { _ in
+            // A completed repair may replace the local book with a different UUID.
+            if !resumeCode.isEmpty { path.removeAll() }
+            reloadBooks()
+        }.overlay(alignment:.bottom) { incomingNotice } }
         .sheet(item:$file) { item in
             Share(url:item.url)
         }
@@ -368,6 +397,7 @@ struct Home: View {
                             }
                         }.value
                         UserDefaults.standard.removeObject(forKey:b.key)
+                        path.removeAll()
                         books.removeAll { $0.id == b.id }
                         reloadBooks()
                     } catch { errorText = error.localizedDescription }

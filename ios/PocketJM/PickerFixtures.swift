@@ -10,6 +10,10 @@ enum PickerFixtures {
             .appendingPathComponent("PJExports",isDirectory:true)
     }
     @MainActor static func prepareIfRequested() async throws {
+        if ProcessInfo.processInfo.arguments.contains("--reader-ui-fixture") {
+            try makeReaderFixture()
+            return
+        }
         guard let directory else { return }
         let fm = FileManager.default
         try fm.createDirectory(at:directory,withIntermediateDirectories:true)
@@ -34,6 +38,28 @@ enum PickerFixtures {
         try await Task.detached(priority: .userInitiated) {
             try makeLargeZIP(in: directory)
         }.value
+    }
+
+    // Opt-in only, on a disposable simulator. Do not alter an existing book.
+    @MainActor private static func makeReaderFixture() throws {
+        let title = "000_PJ_非常长的书名用来确认两行截断以及宽封面的居中裁切"
+        guard !Shelf.all().contains(where: { $0.title == title }) else { return }
+        var book = try Shelf.create(title)
+        for i in 0..<12 {
+            if i != 2 && i != 3 {
+                let size = i == 0 ? CGSize(width: 280, height: 120) : CGSize(width: 120, height: 200)
+                let pixels = UIGraphicsImageRenderer(size: size).pngData { context in
+                    UIColor.systemTeal.setFill()
+                    context.fill(CGRect(origin: .zero, size: size))
+                    UIColor.systemYellow.setFill()
+                    context.fill(CGRect(x: size.width / 2 - 20, y: size.height / 2 - 20, width: 40, height: 40))
+                }
+                try book.validateAndStore(pixels, at: i)
+            }
+            book.count += 1
+        }
+        book.missing = [2] // Page four is unexpectedly unreadable, exercise the decode error state.
+        try Shelf.commit(book)
     }
 
     // A real exported book, not a small ZIP with trailing padding. The app's

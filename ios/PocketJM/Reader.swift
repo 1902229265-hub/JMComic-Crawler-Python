@@ -111,7 +111,7 @@ struct PageView: View {
                 Color.secondary.opacity(0.10).frame(height:cover ? 100 : 180)
                     .overlay {
                         if cover { Image(systemName:"arrow.down.circle") }
-                        else { Label("第 \(index+1) 个位置未下载，请在书架点「补下载」",systemImage:"arrow.down.circle").font(.footnote).padding() }
+                        else { Label("第 \(index+1) 个位置未下载，请返回详情页点「补下载」",systemImage:"arrow.down.circle").font(.footnote).padding() }
                     }
             } else if cover, let image {
                 Image(uiImage: image).resizable().scaledToFill()
@@ -175,6 +175,7 @@ struct Offsets: PreferenceKey {
 }
 struct Reader: View {
     let book: Book
+    var initialPage: Int? = nil
     @AppStorage("night") var night = false
     @Environment(\.scenePhase) private var phase
     @State private var current = 0
@@ -247,7 +248,9 @@ struct Reader: View {
                     current = i
                     UserDefaults.standard.set(i,forKey:book.key)
                 }.onAppear {
-                    let n = min(book.count-1,UserDefaults.standard.integer(forKey:book.key))
+                    guard !restored else { return }
+                    let n = max(0, min(book.count - 1, initialPage ?? book.readingPage ?? 0))
+                    if initialPage != nil { UserDefaults.standard.set(n, forKey: book.key) }
                     current = n
                     DispatchQueue.main.async {
                         proxy.scrollTo(n,anchor:.top)
@@ -266,7 +269,7 @@ struct Reader: View {
                 if !clean {
                     VStack {
                         HStack {
-                            Button("书架") { dismiss() }
+                            Button("返回") { dismiss() }
                             Spacer()
                             Text(book.title).lineLimit(1)
                             Spacer()
