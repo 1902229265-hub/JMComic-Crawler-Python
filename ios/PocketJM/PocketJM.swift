@@ -71,7 +71,12 @@ struct Home: View {
     @State private var catalog = false
     @State private var books:[Book] = []
     @State private var shelfRevision = 0
+    @Namespace private var covers
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var path: [ShelfRoute] = []
+    private func push(_ route: ShelfRoute) {
+        ReadingMotion.navigate(reduced: reduceMotion) { path.append(route) }
+    }
     @State private var more = false
     @State private var filter: ShelfFilter = .all
     @State private var loaded = false
@@ -239,7 +244,7 @@ struct Home: View {
             } catch { errorText = error.localizedDescription }
         }
     }
-    private var shelf: some View {
+    private var shelfContent: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Text("书架").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
@@ -270,24 +275,28 @@ struct Home: View {
                     .padding(.horizontal, 18).padding(.bottom, 8)
                     .accessibilityIdentifier("import.status")
             }
-            ShelfGrid(books: books, loaded: loaded, revision: revision, filter: filter,
+            ShelfGrid(books: books, loaded: loaded, revision: revision, covers: covers, filter: filter,
                       showAll: { filter = .all }, showMore: { more = true },
-                      open: { path.append(.detail($0.id)) })
+                      open: { push(.detail($0.id)) })
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             ShelfDock(shelf: { filter = .all }, search: { catalog = true },
                       download: { resumeCode = ""; online = true })
         }
         .background(ShelfLook.paper.ignoresSafeArea())
-        .accessibilityHidden(more)
-        .overlay {
+    }
+    private var shelf: some View {
+        ZStack {
+            shelfContent.accessibilityHidden(more)
             if more {
                 ShelfMore(canExport: !books.isEmpty, night: $night, close: { more = false },
                           file: { choose(.file) }, folder: { choose(.folder) },
-                          catalog: { catalog = true }, export: { path.append(.export) },
+                          catalog: { catalog = true }, export: { push(.export) },
                           imports: { showingDiagnostics = true }, downloads: { downloadLog = true })
+                    .transition(.opacity)
             }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: more)
         .toolbar(.hidden, for: .navigationBar)
     }
     @ViewBuilder private func destination(_ route: ShelfRoute) -> some View {
@@ -296,7 +305,7 @@ struct Home: View {
             ExportBookList(books: books, export: export)
         case .detail(let id):
             if let book = books.first(where: { $0.id == id }) {
-                BookDetail(book: book, read: { start in path.append(.read(id, start)) },
+                BookDetail(book: book, read: { start in push(.read(id, start)) },
                            export: export, remove: { removing = book },
                            resume: { code in resumeCode = code; online = true })
             } else { unavailableBook }
@@ -318,6 +327,7 @@ struct Home: View {
         NavigationStack(path: $path) {
             shelf.navigationDestination(for: ShelfRoute.self) { route in
                 destination(route).overlay(alignment: .top) { incomingNotice }
+                    .modifier(DetailTransition(route: route, namespace: covers))
             }
         }
         .onChange(of: path) { routes in

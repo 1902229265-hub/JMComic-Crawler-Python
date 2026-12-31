@@ -42,13 +42,14 @@ struct BookDetail: View {
     let resume: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject private var transfers = BackgroundDownloads.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var transfers = BackgroundDownloads.shared
     @State private var lastPage: Int?
 
     private var page: Int { lastPage ?? 0 }
     private var header: some View {
         HStack {
-            Button { dismiss() } label: {
+            Button { ReadingMotion.navigate(reduced: reduceMotion) { dismiss() } } label: {
                 Image(systemName: "chevron.left").frame(width: 44, height: 44)
                     .background(.regularMaterial, in: Circle())
             }

@@ -94,4 +94,21 @@ final class ReaderUITests: XCTestCase {
         retry.tap()
         XCTAssertTrue(app.staticTexts["reader.error.4"].waitForExistence(timeout: 8))
     }
+
+    @MainActor func testReaderVisibilityAndReturn() {
+        let app = launch()
+        enterReader(app)
+        let surface = app.scrollViews["reader.pages"]
+        let point = surface.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        point.tap()
+        let back = app.buttons["reader.back"]
+        let hidden = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: back)
+        XCTAssertEqual(XCTWaiter.wait(for: [hidden], timeout: 4), .completed)
+        point.tap()
+        XCTAssertTrue(back.waitForExistence(timeout: 5))
+        back.tap()
+        XCTAssertTrue(app.buttons["detail.back"].waitForExistence(timeout: 5))
+        app.buttons["detail.back"].tap()
+        XCTAssertTrue(app.buttons["cover." + title].waitForExistence(timeout: 5))
+    }
 }

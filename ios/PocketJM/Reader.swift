@@ -203,6 +203,11 @@ struct Reader: View {
     @State private var openingIndex: Int?
     @State private var restored = false
     @Environment(\.dismiss) var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private func closeReader() {
+        ReadingMotion.navigate(reduced: reduceMotion) { dismiss() }
+    }
+
     init(book: Book, initialPage: Int? = nil) {
         self.book = book
         self.initialPage = initialPage
@@ -261,8 +266,12 @@ struct Reader: View {
                              active: current == i && !tools && !translating,
                              fast: fast, coreML: coreML, noSAM: noSAM, info: info,
                              onDecoded: { index in
-                                 if openingIndex == index { openingIndex = nil }
-                             }, leave: { dismiss() })
+                                 if openingIndex == index {
+                                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                                         openingIndex = nil
+                                     }
+                                 }
+                             }, leave: closeReader)
                         .background(GeometryReader { g in
                             Color.clear.preference(key: Offsets.self, value: [i: g.frame(in: .named("pages")).minY])
                         }).id(i)
@@ -273,7 +282,9 @@ struct Reader: View {
         .coordinateSpace(name: "pages")
         .accessibilityIdentifier("reader.pages")
         .brightness(night ? -0.16 : 0)
-        .onTapGesture { clean.toggle() }
+        .onTapGesture {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { clean.toggle() }
+        }
         .onPreferenceChange(Offsets.self) { offsets in
             guard restored, openingIndex == nil,
                   let i = offsets.filter({ $0.value < 115 }).keys.max(), current != i else { return }
@@ -295,8 +306,9 @@ struct Reader: View {
     private func controls(_ proxy: ScrollViewProxy) -> some View {
         VStack(spacing: 0) {
             if !clean {
-                ReaderTopBar(title: book.title, back: { dismiss() },
+                ReaderTopBar(title: book.title, back: closeReader,
                              translate: { translating = true }, settings: { tools = true })
+                    .transition(ReadingMotion.bar(.top, reduced: reduceMotion))
             }
             Spacer()
             if !tools && !translating {
@@ -309,6 +321,7 @@ struct Reader: View {
                 ReaderBottomBar(current: current, count: book.count,
                                 go: { go($0, in: proxy) }, directory: { directory = true },
                                 settings: { tools = true })
+                    .transition(ReadingMotion.bar(.bottom, reduced: reduceMotion))
             }
         }
     }
@@ -319,7 +332,7 @@ struct Reader: View {
                 pages(proxy).ignoresSafeArea(.container, edges: .vertical)
                     .accessibilityHidden(openingIndex != nil)
                 if openingIndex != nil {
-                    ReaderOpening { dismiss() }
+                    ReaderOpening(back: closeReader).transition(.opacity)
                 } else {
                     controls(proxy)
                 }

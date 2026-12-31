@@ -60,10 +60,12 @@ struct ShelfCover: View {
 
 private struct ShelfTile: View {
     let book: Book
+    let covers: Namespace.ID
+    let progress: String
     let open: () -> Void
 
     private var badge: String {
-        guard book.hasGaps else { return book.pageLabel }
+        guard book.hasGaps else { return progress }
         if let n = book.missing?.count, n > 0 { return "缺 \(n) 页" }
         return "待补页"
     }
@@ -83,6 +85,7 @@ private struct ShelfTile: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .modifier(CoverSource(id: book.id, namespace: covers))
             .accessibilityLabel(book.title + "，" + badge)
             .accessibilityIdentifier("cover." + book.title)
             // Keep the title as a separate static text for VoiceOver and picker tests.
@@ -93,7 +96,7 @@ private struct ShelfTile: View {
                 .accessibilityIdentifier("book." + book.title)
                 .accessibilityAction { open() }
             if book.hasGaps {
-                Label("待补页 · " + book.pageLabel, systemImage: "exclamationmark.circle")
+                Label("待补页 · " + progress, systemImage: "exclamationmark.circle")
                     .font(.caption.weight(.medium)).foregroundStyle(.orange)
             }
         }
@@ -103,7 +106,9 @@ private struct ShelfTile: View {
 struct ShelfGrid: View {
     let books: [Book]
     let loaded: Bool
+    // Refresh progress on return without assigning a new grid ID (which would reset scroll).
     let revision: Int
+    let covers: Namespace.ID
     let filter: ShelfFilter
     let showAll: () -> Void
     let showMore: () -> Void
@@ -137,7 +142,7 @@ struct ShelfGrid: View {
             } else {
                 LazyVGrid(columns: columns, alignment: .leading, spacing: 20) {
                     ForEach(visible) { book in
-                        ShelfTile(book: book) { open(book) }
+                        ShelfTile(book: book, covers: covers, progress: book.pageLabel) { open(book) }
                     }
                 }.padding(.top, 6)
             }
@@ -149,7 +154,7 @@ struct ShelfGrid: View {
 }
 
 struct ShelfDock: View {
-    @ObservedObject private var transfers = BackgroundDownloads.shared
+    @ObservedObject var transfers = BackgroundDownloads.shared
     let shelf: () -> Void
     let search: () -> Void
     let download: () -> Void
@@ -297,6 +302,7 @@ struct ExportBookList: View {
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityIdentifier("export." + book.title)
         }
+        .toolbar(.visible, for: .navigationBar)
         .navigationTitle("选择要导出的漫画").navigationBarTitleDisplayMode(.inline)
         .confirmationDialog("选择导出格式", isPresented: Binding(
             get: { selected != nil }, set: { if !$0 { selected = nil } }

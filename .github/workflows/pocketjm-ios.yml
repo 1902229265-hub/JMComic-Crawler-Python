@@ -4,7 +4,7 @@ on:
   # workflow, manually create pjcheck/<suite>/<unique-id> at the exact SHA
   # to run one suite (or explicitly choose all) without repackaging.
   push:
-    branches: [pocketjm-ios-1.11.0-diag21, 'pjcheck/*/*']
+    branches: [pocketjm-ios-ui-b21, 'pjcheck/*/*']
   workflow_dispatch:
     inputs:
       suite:
@@ -12,7 +12,7 @@ on:
         required: true
         type: choice
         default: picker_gate
-        options: [picker_gate, picker_suite, transports, offline, chapters, download_io, manifest, routes, window, documents, source, integration, all]
+        options: [picker_gate, picker_suite, reader_ui, transports, offline, chapters, download_io, manifest, routes, window, documents, source, integration, all]
 permissions:
   contents: read
 jobs:
@@ -47,7 +47,7 @@ jobs:
           path: weights/
           retention-days: 1
   ipa:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/pocketjm-ios-1.11.0-diag21'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/pocketjm-ios-ui-b21'
     needs: models
     runs-on: macos-26-intel
     timeout-minutes: 75
@@ -159,7 +159,7 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/PocketJM.app Payload/
           test -f Payload/PocketJM.app/Embedded/jmcomic/api.py
           cmp Engine/pocket.py Payload/PocketJM.app/Embedded/pocket.py
-          test "$(plutil -extract CFBundleVersion raw Payload/PocketJM.app/Info.plist)" = 21
+          test "$(plutil -extract CFBundleVersion raw Payload/PocketJM.app/Info.plist)" = 22
           test "$(plutil -extract CFBundleIdentifier raw Payload/PocketJM.app/Info.plist)" = app.pocketjm.reader
           test -f Payload/PocketJM.app/Frameworks/Python.framework/Python
           test -d Payload/PocketJM.app/python/lib/python3.13
@@ -170,23 +170,23 @@ jobs:
           plutil -lint Payload/PocketJM.app/Info.plist
           lipo Payload/PocketJM.app/PocketJM -verify_arch arm64
           test "$(plutil -extract CFBundleShortVersionString raw Payload/PocketJM.app/Info.plist)" = 1.11.0
-          ditto -c -k --keepParent Payload PocketJM-1.11.0-b21-诊断测试版-unsigned.ipa
-          unzip -tq PocketJM-1.11.0-b21-诊断测试版-unsigned.ipa
-          shasum -a 256 PocketJM-1.11.0-b21-诊断测试版-unsigned.ipa
-      - name: Upload Pocket JM 1.11.0 (21) 诊断测试版
+          ditto -c -k --keepParent Payload PocketJM-1.11.0-b22-界面测试版-unsigned.ipa
+          unzip -tq PocketJM-1.11.0-b22-界面测试版-unsigned.ipa
+          shasum -a 256 PocketJM-1.11.0-b22-界面测试版-unsigned.ipa
+      - name: Upload Pocket JM 1.11.0 (22) 界面测试版
         id: package
         uses: actions/upload-artifact@v4
         with:
-          name: PocketJM-1.11.0-b21-诊断测试版
-          path: ios/PocketJM-1.11.0-b21-诊断测试版-unsigned.ipa
+          name: PocketJM-1.11.0-b22-界面测试版
+          path: ios/PocketJM-1.11.0-b22-界面测试版-unsigned.ipa
           if-no-files-found: error
           retention-days: 14
-      - name: Link the diagnostic IPA
+      - name: Link the UI preview IPA
         env:
           IPA_URL: ${{ steps.package.outputs.artifact-url }}
         run: |
-          echo "### [Pocket JM 1.11.0 (21) 诊断测试版 · 未签名 IPA]($IPA_URL)" >> "$GITHUB_STEP_SUMMARY"
-          echo '仅打包及校验文件。未运行测试，导入与下载问题待真机复现。' >> "$GITHUB_STEP_SUMMARY"
+          echo "### [Pocket JM 1.11.0 (22) 界面测试版 · 未签名 IPA]($IPA_URL)" >> "$GITHUB_STEP_SUMMARY"
+          echo '仅打包及校验文件。未运行测试，界面及原有导入、下载问题待真机验证。' >> "$GITHUB_STEP_SUMMARY"
 
   tests:
     if: github.event_name == 'workflow_dispatch' || (github.event.created == true && startsWith(github.ref, 'refs/heads/pjcheck/'))
@@ -212,7 +212,7 @@ jobs:
             REQUEST=${ref%%/*}
           fi
           case "$REQUEST" in
-            picker_gate|picker_suite|transports|offline|chapters|download_io|manifest|routes|window|documents|source|integration|all) ;;
+            picker_gate|picker_suite|reader_ui|transports|offline|chapters|download_io|manifest|routes|window|documents|source|integration|all) ;;
             *) echo "::error::Unknown test target"; exit 2 ;;
           esac
           echo "suite=$REQUEST" >> "$GITHUB_OUTPUT"
@@ -223,7 +223,7 @@ jobs:
       - *generate_project
       - name: Boot local test simulator
         id: simulator
-        if: ${{ (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'transports' || steps.selection.outputs.suite == 'picker_gate' || steps.selection.outputs.suite == 'picker_suite' || steps.selection.outputs.suite == 'integration') }}
+        if: ${{ (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'transports' || steps.selection.outputs.suite == 'picker_gate' || steps.selection.outputs.suite == 'picker_suite' || steps.selection.outputs.suite == 'reader_ui' || steps.selection.outputs.suite == 'integration') }}
         run: |
           set -eo pipefail
           xcrun simctl list devices available
@@ -350,8 +350,18 @@ jobs:
         id: transports
         if: ${{ !cancelled() && steps.sim_build.outcome == 'success' && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'transports') }}
         run: bash tests/run_transfers.sh
+      - name: Check shelf, details, reader and image settings
+        id: reader_ui
+        if: ${{ !cancelled() && steps.simulator.outcome == 'success' && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'reader_ui') }}
+        run: |
+          set -eo pipefail
+          xcrun simctl bootstatus "$SIM_ID" -b
+          xcodebuild -project PocketJM.xcodeproj -scheme PocketJM -configuration Debug -destination "id=$SIM_ID" -derivedDataPath sim -parallel-testing-enabled NO -only-testing:PickerUITests/ReaderUITests -resultBundlePath ReaderUI.xcresult ONLY_ACTIVE_ARCH=YES test | tee reader-ui.log
+          for method in testScopedCatalogAndBookChoiceBeforeExport testDetailAndReturnToSameShelf testReaderControlsAndDisabledColorMode testDirectoryAndUnreadablePage testReaderVisibilityAndReturn; do
+            grep -E "$method.*passed" reader-ui.log
+          done
       - name: Keep failed picker screenshots, hierarchy and test logs
-        if: ${{ !cancelled() && (steps.picker_gate.outcome == 'failure' || steps.picker_suite.outcome == 'failure') }}
+        if: ${{ !cancelled() && (steps.picker_gate.outcome == 'failure' || steps.picker_suite.outcome == 'failure' || steps.reader_ui.outcome == 'failure') }}
         uses: actions/upload-artifact@v4
         with:
           name: Picker-failure-${{ github.run_attempt }}
@@ -360,6 +370,8 @@ jobs:
             ios/PickerSuite.xcresult
             ios/picker-gate.log
             ios/picker-test.log
+            ios/ReaderUI.xcresult
+            ios/reader-ui.log
           include-hidden-files: true
           retention-days: 7
       - name: Report test outcomes
@@ -376,7 +388,7 @@ jobs:
             printf '| %s | %s |\n' "$1" "$result"
           }
           {
-            echo '### Pocket JM 1.11.0 (21) 诊断测试版'
+            echo '### Pocket JM 1.11.0 (22) 界面测试版'
             echo '| 检查项目 | 结果 |'
             echo '| --- | --- |'
             report 'CBZ、ZIP、PDF 选择、入库及重启' '${{ steps.picker_gate.outcome }}'
@@ -390,5 +402,6 @@ jobs:
             report '下载入口文案' '${{ steps.source.outcome }}'
             report 'iOS 模拟器 CPython 集成' '${{ steps.integration.outcome }}'
             report '选择器打开、取消及重开' '${{ steps.picker_suite.outcome }}'
+            report '书架、详情、阅读器和设置' '${{ steps.reader_ui.outcome }}'
             report '本地 HTTPS 双通道与 10 次切换' '${{ steps.transports.outcome }}'
           } >> "$GITHUB_STEP_SUMMARY"
