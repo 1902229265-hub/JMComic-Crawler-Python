@@ -104,28 +104,47 @@ struct ReadingTools: View {
                 .background(selected ? Color(red:0.02,green:0.42,blue:0.35) : Color.secondary.opacity(0.1),in:RoundedRectangle(cornerRadius:14))
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
     }
-    private var panel:some View {
-        VStack(alignment:.leading,spacing:15) {
+    // The existing quickAI preference is shared by scaling and painting.
+    // Show its alternative control only for scale-only reading.
+    private func modeSelector(_ title: String, id: String) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(title).font(.subheadline.weight(.semibold))
             HStack {
-                Label("超分与上色",systemImage:"sparkles").font(.headline)
-                Spacer()
-                Text(fast ? "内置 · 免下载" : "精细 · 较慢").font(.caption.bold()).foregroundStyle(.secondary)
-            }
-            HStack { choice("原图",scale == 1){scale = 1}; choice("2×",scale == 2){scale = 2}; choice("4×",scale == 4){scale = 4} }
-            HStack {
-                choice("快速",fast){fast = true}
-                choice("精细",!fast){
+                choice("快速", fast) { fast = true }.accessibilityIdentifier(id + ".fast")
+                choice("精细", !fast) {
                     if installed.contains(.scale) { fast = false }
                     else { message = "请先在下方获取精细超分模型。" }
-                }
+                }.accessibilityIdentifier(id + ".fine")
+            }
+        }
+    }
+
+    private var panel: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Toggle("夜间阅读", isOn: $night)
+            Divider()
+            Label("超分辨率", systemImage: "viewfinder").font(.headline)
+            HStack {
+                choice("原图", scale == 1) { scale = 1 }
+                choice("2×", scale == 2) { scale = 2 }
+                choice("4×", scale == 4) { scale = 4 }
+            }
+            if !paint && scale > 1 {
+                modeSelector("超分模式", id: "scale.mode")
             }
             Divider()
             if installed.contains(.paint) {
-                Toggle("AI 自动上色",isOn:$paint)
+                Toggle("AI 自动上色", isOn: $paint).accessibilityIdentifier("paint.enabled")
             } else {
                 Text("缺少内置上色模型，请重新安装完整版")
             }
-            Toggle("夜间阅读",isOn:$night)
+            modeSelector("上色模式", id: "paint.mode")
+                .disabled(!paint)
+                .saturation(paint ? 1 : 0)
+                .opacity(paint ? 1 : 0.44)
+            if paint && scale > 1 {
+                Text("超分和上色共享快速、精细模式。").font(.caption).foregroundStyle(.secondary)
+            }
             Text("快速 2× 使用 ArtCNN。快速上色 384px，精细上色 512px + SAM。预处理后 5 页，发热时减至 2 页，低电量模式 1 页。按住页面查看原图。").font(.caption).foregroundStyle(.secondary)
             if busy != nil && bytes > 0 {
                 ProgressView(value:min(1,Double(bytes)/(busy == .paint ? 66122218 : 17900000)))
@@ -138,6 +157,7 @@ struct ReadingTools: View {
     var body:some View {
         NavigationStack {
             Form {
+                Section { panel.listRowInsets(EdgeInsets()).listRowBackground(Color.clear) }
                 Section {
                     if installed.contains(.scale) && installed.contains(.paint) {
                         Label("全部模型已就绪 · 可离线使用",systemImage:"checkmark.circle.fill").foregroundStyle(.teal)
@@ -149,7 +169,6 @@ struct ReadingTools: View {
                     }
                     if checking { ProgressView("正在校验模型文件…") }
                 }
-                Section { panel.listRowInsets(EdgeInsets()).listRowBackground(Color.clear) }
                 Section {
                     ForEach([Weights.paint, .scale],id:\.self) { w in
                         HStack {
@@ -188,13 +207,13 @@ struct ReadingTools: View {
                     Text("所有图像处理都在本机完成。内置模型无需导入，精细模式处理较慢。")
                 }
                 #if !targetEnvironment(simulator)
-                Section("上色后端") {
+                Section("高级设置 · 上色后端") {
                     Toggle("尝试 Core ML 加速",isOn:$coreML)
                     Text("实验选项，默认关闭。快速上色及精细识别分别尝试使用 Core ML，部分运算可能仍由 CPU 完成。切换后请用同一页对比推理时间和画质。").font(.caption)
                 }
                 #endif
                 if !fast && paint {
-                    Toggle("精细（无 SAM）",isOn:$noSAM)
+                    Section("精细模式选项") { Toggle("精细（无 SAM）",isOn:$noSAM) }
                 }
                 ColorExportView(url:pageURL,page:pageNumber,fast:fast,coreML:coreML,noSAM:!fast && noSAM).id("\(pageNumber)-\(fast)-\(coreML)-\(noSAM)")
                 Section("本次阅读诊断") {
@@ -203,12 +222,12 @@ struct ReadingTools: View {
                     Text("记录页码、温控、缓存及推理时间。退出阅读器后清除。").font(.caption)
                 }
                 Section("翻译") {
-                    Text("点阅读页右上角的文字气泡图标（iOS 18 起）。通过系统文字识别和翻译生成简中对照，可能需要下载系统语言包。").font(.footnote)
+                    Text("点阅读页右上角「更多」中的「翻译当前页」（iOS 18 起）。通过系统文字识别和翻译生成简中对照，可能需要下载系统语言包。").font(.footnote)
                 }
             }.disabled(checking).scrollContentBackground(.hidden)
                 .background(LinearGradient(colors:[Color.mint.opacity(0.22),Color.clear,Color.teal.opacity(0.14)],startPoint:.topLeading,endPoint:.bottomTrailing).ignoresSafeArea())
                 .navigationTitle("阅读设置").navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("完成"){dismiss()}.disabled(busy != nil || checking) }
+            .toolbar { Button("完成"){dismiss()}.disabled(busy != nil || checking).accessibilityIdentifier("settings.done") }
         }.modifier(Frost()).interactiveDismissDisabled(busy != nil || checking)
         .sheet(isPresented:$importing) { ModelPicker(result:picked) }
         .alert("模型导入",isPresented:$showNotice) { Button("知道了") {} } message: {Text(notice)}

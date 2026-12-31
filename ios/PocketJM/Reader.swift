@@ -60,33 +60,6 @@ final class RenderProgress: ObservableObject {
     func reset() { token = UUID(); busy = false; text = ""; value = 0 }
 }
 
-struct ProgressGlass: View {
-    @ObservedObject var info:RenderProgress
-    let page:Int
-    let stop:()->Void
-    var body:some View {
-        if page == info.page && !info.text.isEmpty {
-            HStack(spacing:12) {
-                if info.busy { ProgressView().tint(.white) }
-                VStack(alignment:.leading,spacing:5) {
-                    HStack {
-                        Text(info.text).lineLimit(info.busy ? 2 : nil).fixedSize(horizontal:false,vertical:true)
-                        if info.busy {
-                            Text(info.began,style:.timer).monospacedDigit().fixedSize()
-                        }
-                    }
-                    if !info.summary.isEmpty { Text(info.summary).foregroundStyle(.mint) }
-                    if info.busy { ProgressView(value:info.value).tint(.mint) }
-                }
-                Spacer(minLength:0)
-                Button(info.busy ? "停止" : "关闭",action:stop).buttonStyle(.bordered)
-            }.font(.footnote.bold()).foregroundStyle(.white).padding(12)
-                .background(.black.opacity(0.64),in:RoundedRectangle(cornerRadius:20))
-                .background(.thinMaterial,in:RoundedRectangle(cornerRadius:20))
-                .padding(.horizontal,16)
-        }
-    }
-}
 struct PageView: View {
     let book: Book
     let index: Int
@@ -101,18 +74,42 @@ struct PageView: View {
     @Environment(\.scenePhase) private var phase
     @State private var rendered:UIImage?
     @State private var comparing = false
+    var onDecoded: ((Int) -> Void)? = nil
+    var leave: (() -> Void)? = nil
+    @State private var failed = false
+    @State private var retry = 0
 
 
     private var key:String { PageJob(id:book.id,index:index,scale:scale,paint:paint,fast:fast,coreML:paint && coreML,noSAM:paint && !fast && noSAM).key }
     @State private var image: UIImage?
+
+    private func problem(missing: Bool) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: missing ? "arrow.down.circle" : "exclamationmark.triangle").font(.title2)
+            Text(missing ? "第 \(index + 1) 页尚未下载" : "第 \(index + 1) 页无法读取")
+                .font(.headline).accessibilityIdentifier("reader.error.\(index + 1)")
+            if missing && book.pendingCode != nil {
+                Text("请返回详情页点「补下载」").font(.footnote)
+            }
+            HStack(spacing: 18) {
+                if !missing {
+                    Button("重新加载") { failed = false; retry += 1 }
+                        .accessibilityIdentifier("reader.retry.\(index + 1)")
+                }
+                if let leave { Button("返回详情", action: leave) }
+            }.buttonStyle(.bordered)
+        }.frame(maxWidth: .infinity, minHeight: 200)
+            .background(Color.secondary.opacity(0.08))
+    }
+
     var body: some View {
-        Group {
+        VStack(spacing: 0) {
             if book.missing?.contains(index) == true {
-                Color.secondary.opacity(0.10).frame(height:cover ? 100 : 180)
-                    .overlay {
-                        if cover { Image(systemName:"arrow.down.circle") }
-                        else { Label("第 \(index+1) 个位置未下载，请返回详情页点「补下载」",systemImage:"arrow.down.circle").font(.footnote).padding() }
-                    }
+                if cover {
+                    Color.orange.opacity(0.12).overlay { Image(systemName: "arrow.down.circle") }
+                } else {
+                    problem(missing: true)
+                }
             } else if cover, let image {
                 Image(uiImage: image).resizable().scaledToFill()
             } else if let image {
@@ -139,8 +136,18 @@ struct PageView: View {
                         if let item,item.0 == key {rendered=item.1}
                     }
             }
-            else { Color.secondary.opacity(0.08).aspectRatio(0.72,contentMode:.fit).overlay(ProgressView()) }
-        }.task(id:book.id) {
+            else if failed {
+                if cover {
+                    Color.secondary.opacity(0.08).overlay { Image(systemName: "photo") }
+                } else { problem(missing: false) }
+            } else {
+                Color.secondary.opacity(0.08).aspectRatio(0.72,contentMode:.fit).overlay(ProgressView())
+            }
+        }.task(id: "\(book.id)-\(index)-\(retry)") {
+            if book.missing?.contains(index) == true {
+                onDecoded?(index)
+                return
+            }
             let path = book.page(index)
             let size = cover ? 420 : 2950
             let isCover = cover
@@ -160,7 +167,11 @@ struct PageView: View {
                 if isCover { CoverCache.images.setObject(decoded,forKey:cacheKey,cost:img.bytesPerRow*img.height) }
                 return (decoded,PageTiming.now-begin)
             }.value
-            if !Task.isCancelled { image = timed.0 }
+            if !Task.isCancelled {
+                image = timed.0
+                failed = timed.0 == nil
+                onDecoded?(index)
+            }
             if !cover {
                 await info.queue.displayLog("readerDecode p=\(index+1) readerDecodeMs=\(PageTiming.ms(timed.1)) ok=\(timed.0 != nil) cancelled=\(Task.isCancelled)")
             }
@@ -187,9 +198,19 @@ struct Reader: View {
     @State private var translating = false
     @AppStorage("readerScale") private var scale = 1
     @AppStorage("readerColor") private var paint = false
-    @State private var clean = false
+    @State private var clean = true
+    @State private var directory = false
+    @State private var openingIndex: Int?
     @State private var restored = false
     @Environment(\.dismiss) var dismiss
+    init(book: Book, initialPage: Int? = nil) {
+        self.book = book
+        self.initialPage = initialPage
+        let index = max(0, min(book.count - 1, initialPage ?? book.readingPage ?? 0))
+        _current = State(initialValue: index)
+        _openingIndex = State(initialValue: index)
+    }
+
     private var job:PageJob? {
         guard restored,phase == .active,!tools,!translating,(paint || scale>1),current>=0,current<book.count else {return nil}
         return PageJob(id:book.id,index:current,scale:scale,paint:paint,fast:fast,coreML:paint && coreML,noSAM:paint && !fast && noSAM)
@@ -225,78 +246,87 @@ struct Reader: View {
             }
         }
     }
+    private func go(_ index: Int, in proxy: ScrollViewProxy) {
+        guard book.count > 0 else { return }
+        let target = min(max(0, index), book.count - 1)
+        if target != current { info.markTurn(target) }
+        proxy.scrollTo(target, anchor: .top)
+    }
+
+    private func pages(_ proxy: ScrollViewProxy) -> some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(0..<book.count, id: \.self) { i in
+                    PageView(book: book, index: i, scale: scale, paint: paint,
+                             active: current == i && !tools && !translating,
+                             fast: fast, coreML: coreML, noSAM: noSAM, info: info,
+                             onDecoded: { index in
+                                 if openingIndex == index { openingIndex = nil }
+                             }, leave: { dismiss() })
+                        .background(GeometryReader { g in
+                            Color.clear.preference(key: Offsets.self, value: [i: g.frame(in: .named("pages")).minY])
+                        }).id(i)
+                }
+                Color.clear.frame(height: 180)
+            }
+        }
+        .coordinateSpace(name: "pages")
+        .accessibilityIdentifier("reader.pages")
+        .brightness(night ? -0.16 : 0)
+        .onTapGesture { clean.toggle() }
+        .onPreferenceChange(Offsets.self) { offsets in
+            guard restored, openingIndex == nil,
+                  let i = offsets.filter({ $0.value < 115 }).keys.max(), current != i else { return }
+            info.markTurn(i)
+            current = i
+            UserDefaults.standard.set(i, forKey: book.key)
+        }
+        .onAppear {
+            guard !restored else { return }
+            let n = current
+            if initialPage != nil { UserDefaults.standard.set(n, forKey: book.key) }
+            DispatchQueue.main.async {
+                proxy.scrollTo(n, anchor: .top)
+                restored = true
+            }
+        }
+    }
+
+    private func controls(_ proxy: ScrollViewProxy) -> some View {
+        VStack(spacing: 0) {
+            if !clean {
+                ReaderTopBar(title: book.title, back: { dismiss() },
+                             translate: { translating = true }, settings: { tools = true })
+            }
+            Spacer()
+            if !tools && !translating {
+                ProgressGlass(info: info, page: current, controlsVisible: !clean) {
+                    if info.busy { paint = false; scale = 1 }
+                    info.reset()
+                }.id(info.token)
+            }
+            if !clean {
+                ReaderBottomBar(current: current, count: book.count,
+                                go: { go($0, in: proxy) }, directory: { directory = true },
+                                settings: { tools = true })
+            }
+        }
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
             ZStack {
-                ScrollView {
-                    LazyVStack(spacing:0) {
-                        ForEach(0..<book.count,id:\.self) { i in
-                            PageView(book:book,index:i,scale:scale,paint:paint,active:current == i && !tools && !translating,fast:fast,coreML:coreML,noSAM:noSAM,info:info)
-                                .background(GeometryReader { g in
-                                    Color.clear.preference(key:Offsets.self,value:[i:g.frame(in:.named("pages")).minY])
-                                }).id(i)
-                        }
-                        Color.clear.frame(height:180)
-                    }
-                }.coordinateSpace(name:"pages")
-                .brightness(night ? -0.16 : 0)
-                .onTapGesture { clean.toggle() }
-                .onPreferenceChange(Offsets.self) { offsets in
-                    guard restored, let i = offsets.filter({ $0.value < 115 }).keys.max() else { return }
-                    guard current != i else { return }
-                    info.markTurn(i)
-                    current = i
-                    UserDefaults.standard.set(i,forKey:book.key)
-                }.onAppear {
-                    guard !restored else { return }
-                    let n = max(0, min(book.count - 1, initialPage ?? book.readingPage ?? 0))
-                    if initialPage != nil { UserDefaults.standard.set(n, forKey: book.key) }
-                    current = n
-                    DispatchQueue.main.async {
-                        proxy.scrollTo(n,anchor:.top)
-                        restored = true
-                    }
+                pages(proxy).ignoresSafeArea(.container, edges: .vertical)
+                    .accessibilityHidden(openingIndex != nil)
+                if openingIndex != nil {
+                    ReaderOpening { dismiss() }
+                } else {
+                    controls(proxy)
                 }
-                if !tools && !translating {
-                    VStack {
-                        Spacer()
-                        ProgressGlass(info:info,page:current) {
-                            if info.busy { paint = false; scale = 1 }
-                            info.reset()
-                        }.padding(.bottom,clean ? 12 : 80)
-                    }
-                }
-                if !clean {
-                    VStack {
-                        HStack {
-                            Button("返回") { dismiss() }
-                            Spacer()
-                            Text(book.title).lineLimit(1)
-                            Spacer()
-                            if #available(iOS 18.0,*) {
-                                Button { translating = true } label: { Image(systemName:"character.bubble").frame(width:40,height:44) }.accessibilityLabel("翻译当前页")
-                            }
-                            Button { tools = true } label: {
-                                Image(systemName:"ellipsis").font(.headline).frame(width:46,height:38)
-                                    .background(.ultraThinMaterial,in:Capsule())
-                                    .overlay(Capsule().stroke(.white.opacity(0.48)))
-                            }.accessibilityLabel("阅读设置")
-                        }.padding().background(.regularMaterial)
-                        Spacer()
-                        HStack {
-                            Button { let target=max(0,current-1); if target != current {info.markTurn(target)}; proxy.scrollTo(target,anchor:.top) } label: { Image(systemName:"chevron.left") }
-                            if book.count>1 {
-                                Slider(value:Binding(get:{ Double(current) },set:{ n in
-                                    if current != Int(n) {info.markTurn(Int(n))}
-                                    current = Int(n)
-                                    proxy.scrollTo(Int(n),anchor:.top)
-                                }),in:0...Double(book.count-1),step:1)
-                            }
-                            Text("\(current+1)/\(book.count)").font(.caption.monospacedDigit())
-                            Button { let target=min(book.count-1,current+1); if target != current {info.markTurn(target)}; proxy.scrollTo(target,anchor:.top) } label: { Image(systemName:"chevron.right") }
-                        }.padding().background(.regularMaterial)
-                    }
-                }
+            }
+            .sheet(isPresented: $directory) {
+                ReaderDirectory(book: book, current: current) { go($0, in: proxy) }
+                    .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
             }
         }.background(night ? Color.black : Color(uiColor:.systemBackground))
         .onChange(of:job) { schedule($0) }

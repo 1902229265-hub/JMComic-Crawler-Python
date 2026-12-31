@@ -43,4 +43,55 @@ final class ReaderUITests: XCTestCase {
         app.buttons["detail.back"].tap()
         XCTAssertTrue(app.buttons["cover." + title].waitForExistence(timeout: 5))
     }
+
+    @MainActor private func enterReader(_ app: XCUIApplication) {
+        openDetail(app)
+        let read = app.buttons["detail.read"]
+        if !read.isHittable { app.swipeUp() }
+        read.tap()
+        let pages = app.scrollViews["reader.pages"]
+        XCTAssertTrue(pages.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["reader.settings"].exists)
+        pages.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.buttons["reader.settings"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor func testReaderControlsAndDisabledColorMode() {
+        let app = launch()
+        enterReader(app)
+        XCTAssertFalse(app.buttons["书签"].exists)
+        XCTAssertTrue(app.sliders["reader.slider"].exists)
+        app.buttons["reader.settings"].tap()
+        let automatic = app.switches["paint.enabled"]
+        let fast = app.buttons["paint.mode.fast"]
+        let fine = app.buttons["paint.mode.fine"]
+        XCTAssertTrue(automatic.waitForExistence(timeout: 5))
+        XCTAssertTrue(fast.waitForExistence(timeout: 5))
+        XCTAssertTrue(fine.exists)
+        XCTAssertFalse(fast.isEnabled)
+        XCTAssertFalse(fine.isEnabled)
+        automatic.tap()
+        XCTAssertTrue(fast.isEnabled)
+        XCTAssertTrue(fine.isEnabled)
+        automatic.tap()
+        XCTAssertFalse(fast.isEnabled)
+        app.buttons["settings.done"].tap()
+        XCTAssertTrue(app.buttons["reader.back"].waitForExistence(timeout: 5))
+        app.buttons["reader.back"].tap()
+        XCTAssertTrue(app.staticTexts["detail.title"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor func testDirectoryAndUnreadablePage() {
+        let app = launch()
+        enterReader(app)
+        app.buttons["reader.directory"].tap()
+        let target = app.buttons["page.select.4"]
+        XCTAssertTrue(target.waitForExistence(timeout: 5))
+        target.tap()
+        XCTAssertTrue(app.staticTexts["reader.error.4"].waitForExistence(timeout: 8))
+        let retry = app.buttons["reader.retry.4"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 5))
+        retry.tap()
+        XCTAssertTrue(app.staticTexts["reader.error.4"].waitForExistence(timeout: 8))
+    }
 }
