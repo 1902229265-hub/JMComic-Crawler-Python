@@ -257,6 +257,12 @@ struct AuthorizedCatalogView: View {
     var body:some View {
         NavigationStack {
             List {
+                Section {
+                    Label("只搜索授权目录", systemImage: "magnifyingglass")
+                        .font(.headline).accessibilityIdentifier("catalog.scope")
+                    Text("连接后可筛选当前目录。目录支持服务器搜索时，可搜索更多条目。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 Section("授权目录或漫画文件") {
                     TextField("HTTPS OPDS / CBZ / ZIP 地址",text:$address).textInputAutocapitalization(.never).autocorrectionDisabled()
                     TextField("账号（可选）",text:$user).textInputAutocapitalization(.never).autocorrectionDisabled()

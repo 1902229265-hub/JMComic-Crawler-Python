@@ -2,12 +2,21 @@ import XCTest
 
 final class PickerUITests: XCTestCase {
     @MainActor
+    private func openMore(_ app: XCUIApplication) {
+        let more = app.buttons["shelf.more"]
+        XCTAssertTrue(more.waitForExistence(timeout: 15))
+        more.tap()
+        XCTAssertTrue(app.buttons["import.file"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor
     func testOpenCancelAndReopenPicker() {
         let app = XCUIApplication()
         app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
         for (index, entry) in ["import.file","import.folder","import.file"].enumerated() {
             if index == 2 {
+                openMore(app)
                 let diagnostics = app.buttons["import.diagnostics"]
                 XCTAssertTrue(diagnostics.waitForExistence(timeout: 10))
                 diagnostics.tap()
@@ -19,6 +28,7 @@ final class PickerUITests: XCTestCase {
                 XCTAssertTrue(app.buttons["import.shareLog"].waitForExistence(timeout: 10))
                 app.buttons["import.closeLog"].tap()
             }
+            openMore(app)
             let button = app.buttons[entry]
             XCTAssertTrue(button.waitForExistence(timeout: 20))
             button.tap()
@@ -124,9 +134,10 @@ extension PickerUITests {
             return false
         }
         for title in titles {
+            XCTAssertFalse(app.staticTexts["book."+title].exists)
+            openMore(app)
             let button = app.buttons["import.file"]
             XCTAssertTrue(button.waitForExistence(timeout:30))
-            XCTAssertFalse(app.staticTexts["book."+title].exists)
             button.tap()
             XCTAssertTrue(app.staticTexts["picker.file"].waitForExistence(timeout: 15))
             guard openExports(for:title) else {
@@ -159,6 +170,7 @@ extension PickerUITests {
             XCTAssertTrue(row.waitForExistence(timeout:10),"Missing after restart \(title) \(app.debugDescription)")
             print("Relaunched shelf contains \(title)")
         }
+        openMore(app)
         if !app.buttons["import.diagnostics"].isHittable { app.swipeDown() }
         app.buttons["import.diagnostics"].tap()
         XCTAssertTrue(app.buttons["import.shareLog"].waitForExistence(timeout: 15))

@@ -113,6 +113,8 @@ struct PageView: View {
                         if cover { Image(systemName:"arrow.down.circle") }
                         else { Label("第 \(index+1) 个位置未下载，请在书架点「补下载」",systemImage:"arrow.down.circle").font(.footnote).padding() }
                     }
+            } else if cover, let image {
+                Image(uiImage: image).resizable().scaledToFill()
             } else if let image {
                 Image(uiImage:comparing ? image : (rendered ?? image)).resizable()
                     .aspectRatio(image.size.width/image.size.height,contentMode:.fit)

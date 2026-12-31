@@ -72,6 +72,11 @@ struct Home: View {
     @State private var books:[Book] = []
     @State private var shelfRevision = 0
     @State private var opened: Book?
+    @State private var more = false
+    @State private var filter: ShelfFilter = .all
+    @State private var loaded = false
+    @State private var choosingExport = false
+    @State private var downloadLog = false
     @State private var removing: Book?
     @State private var file: SharedFile?
     @State private var selection: PickerRequest?
@@ -100,6 +105,7 @@ struct Home: View {
             let result = await Task.detached(priority:.utility) { Shelf.all() }.value
             if expected == shelfRevision {
                 books = result
+                loaded = true
                 let ms = (ProcessInfo.processInfo.systemUptime-started)*1000
                 Logger(subsystem:"app.pocketjm.reader",category:"Performance").info("shelfLoad books=\(result.count) ms=\(ms)")
             }
@@ -234,84 +240,83 @@ struct Home: View {
             } catch { errorText = error.localizedDescription }
         }
     }
-    func row(_ b:Book) -> some View {
-        HStack(spacing:14) {
-            PageView(book:b,index:0,cover:true).frame(width:76,height:106).clipShape(RoundedRectangle(cornerRadius:8)).onTapGesture { opened = b }
-            VStack(alignment:.leading,spacing:9) {
-                Text(b.title).font(.headline).lineLimit(2).accessibilityIdentifier("book." + b.title)
-                Text("第 \(UserDefaults.standard.integer(forKey:b.key)+1) 页 / 共 \(b.count) 页").font(.caption).foregroundStyle(.secondary)
-                if let code = b.pendingCode {
-                    Text(b.warning ?? "有缺页").foregroundStyle(.orange).font(.caption)
-                    Button("补下载 · "+code) { resumeCode = code; online = true }.buttonStyle(.borderless).disabled(background.job != nil || background.busy)
-                }
-                Button("继续阅读") { opened = b }.buttonStyle(.borderless)
+    private var shelf: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text("书架").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                Menu {
+                    Picker("分类", selection: $filter) {
+                        ForEach(ShelfFilter.allCases, id: \.self) { value in
+                            Text(value.rawValue).tag(value)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(filter.rawValue).font(.subheadline.weight(.medium))
+                        Image(systemName: "chevron.down").font(.caption2.bold())
+                    }.frame(minHeight: 44)
+                }.foregroundStyle(.primary).accessibilityIdentifier("shelf.category")
+                Spacer()
+                Button { more.toggle() } label: {
+                    Image(systemName: "ellipsis").font(.title3.bold())
+                        .foregroundStyle(.primary).frame(width: 44, height: 44)
+                        .background(.regularMaterial, in: Circle())
+                        .overlay(Circle().strokeBorder(.primary.opacity(0.08)))
+                }.accessibilityLabel("更多").accessibilityIdentifier("shelf.more")
+            }.padding(.horizontal, 18).padding(.vertical, 8)
+            if !importStatus.isEmpty {
+                Text(importStatus).font(.callout).lineLimit(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .padding(.horizontal, 18).padding(.bottom, 8)
+                    .accessibilityIdentifier("import.status")
             }
-            Spacer()
-            Menu {
-                Button("导出漫画 CBZ") { export(b, format: .cbz) }
-                Button("导出原图 ZIP") { export(b, format: .zip) }
-                Button("导出 PDF") { export(b) }
-                Button("从头阅读") { UserDefaults.standard.removeObject(forKey:b.key); opened = b }
-                Button("删除",role:.destructive) { removing = b }
-            } label: { Image(systemName:"ellipsis.circle").font(.title2).frame(width:40,height:44) }
+            ShelfGrid(books: books, loaded: loaded, revision: revision, filter: filter,
+                      showAll: { filter = .all }, showMore: { more = true },
+                      open: { opened = $0 })
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            ShelfDock(shelf: { filter = .all }, search: { catalog = true },
+                      download: { resumeCode = ""; online = true })
+        }
+        .background(ShelfLook.paper.ignoresSafeArea())
+        .accessibilityHidden(more)
+        .overlay {
+            if more {
+                ShelfMore(canExport: !books.isEmpty, night: $night, close: { more = false },
+                          file: { choose(.file) }, folder: { choose(.folder) },
+                          catalog: { catalog = true }, export: { choosingExport = true },
+                          imports: { showingDiagnostics = true }, downloads: { downloadLog = true })
+            }
+        }
+        .toolbar(.hidden, for: .navigationBar)
     }
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    VStack(alignment:.leading,spacing:14) {
-                        HStack {
-                            Label("Pocket JM",systemImage:"books.vertical.fill").font(.title2.bold()).foregroundStyle(.white)
-                            Spacer()
-                            Button { showingDiagnostics = true } label: {
-                                Label("导入诊断", systemImage: "doc.text.magnifyingglass").font(.footnote)
-                            }.buttonStyle(.bordered).tint(.white).accessibilityIdentifier("import.diagnostics")
-                        }
-                        HStack {
-                            Button { choose(.file) } label: {
-                                Label("导入文件",systemImage:"square.and.arrow.down")
-                            }.buttonStyle(.borderedProminent).tint(.orange).foregroundColor(.black)
-                                .accessibilityIdentifier("import.file")
-                            Button {
-                                resumeCode = ""; online = true
-                            } label: {
-                                Text(background.job == nil ? "编号下载" : (background.job?.planComplete == false ? "下载 · 已接收 \(background.job?.sizes.count ?? 0) 页" : "下载 · \(background.job?.sizes.count ?? 0)/\(background.job?.pages.count ?? 0)"))
-                            }.buttonStyle(.bordered).tint(.white)
-                        }
-                        Button { choose(.folder) } label: {
-                            Label("导入图片文件夹", systemImage:"folder")
-                        }.buttonStyle(.bordered).tint(.white)
-                            .accessibilityIdentifier("import.folder")
-                        Button { catalog = true } label: {
-                            Label("授权目录 / 链接导入",systemImage:"link")
-                        }.buttonStyle(.bordered).tint(.white)
-                        if !importStatus.isEmpty { Text(importStatus).font(.callout).foregroundStyle(.white).accessibilityIdentifier("import.status") }
-                    }.padding(.vertical,10)
-                }.listRowBackground(Color(red:0.07,green:0.25,blue:0.22))
-                Section("本机书架 · \(books.count)") {
-                    if books.isEmpty { Text("从「文件」导入ZIP、CBZ、PDF 或图片目录，保存后即可离线阅读。").foregroundStyle(.secondary) }
-                    ForEach(books) { b in row(b) }.id(revision)
-                }
-            }.navigationTitle("我的书架")
-            .toolbar { Button { night.toggle() } label: { Image(systemName:night ? "sun.max":"moon") } }
-            .disabled(!working.isEmpty)
-            .overlay {
-                if !working.isEmpty {
-                    VStack(spacing:12) {
-                        ProgressView(working)
-                        if let importTask {
-                            Text(readingSince, style: .timer).font(.caption.monospacedDigit())
-                            Button("取消导入") { importTask.cancel() }
-                        }
-                    }.padding(24).background(.regularMaterial,in:RoundedRectangle(cornerRadius:16))
-                }
+            shelf.navigationDestination(isPresented: $choosingExport) {
+                ExportBookList(books: books, export: export).overlay(alignment: .top) { incomingNotice }
             }
-        }.preferredColorScheme(night ? .dark : nil)
+        }
+        .disabled(!working.isEmpty)
+        .overlay {
+            if !working.isEmpty {
+                VStack(spacing: 12) {
+                    ProgressView(working)
+                    if let importTask {
+                        Text(readingSince, style: .timer).font(.caption.monospacedDigit())
+                        Button("取消导入") { importTask.cancel() }
+                    }
+                }.padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+            }
+        }
+        .preferredColorScheme(night ? .dark : nil)
+        .sheet(isPresented: $downloadLog) {
+            DownloadDiagnosticsView().overlay(alignment: .bottom) { incomingNotice }
+        }
         .onOpenURL { url in
             let id = UUID()
             diagnostics.record(id, "外部打开或「文件」共享 · 已收到 onOpenURL 回调")
-            showNotice = opened != nil || online || catalog || showingDiagnostics
+            showNotice = opened != nil || online || catalog || showingDiagnostics || downloadLog || choosingExport
             receive(.success(url), id: id)
         }
         .onChange(of: importStatus) { status in
