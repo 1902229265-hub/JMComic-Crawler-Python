@@ -45,20 +45,24 @@ jobs:
       run:
         working-directory: ios
     steps:
-      - uses: actions/checkout@v4
+      - &checkout_ios
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - &download_models
+        uses: actions/download-artifact@v4
         with:
           name: Light-CC-BY-NC-SA
           path: ios/Models150
-      - name: Select Xcode 26.3
+      - &select_xcode
+        name: Select Xcode 26.3
         run: |
           set -eo pipefail
           sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
           xcodebuild -version
           xcodebuild -version -sdk iphoneos
-      - name: Prepare repository engine and BeeWare CPython
+      - &prepare_engine
+        name: Prepare repository engine and BeeWare CPython
         run: |
           set -eo pipefail
           python3 Engine/prepare.py
@@ -82,7 +86,9 @@ jobs:
           ls -l Python.xcframework/ios-arm64/Python.framework/Headers | head -15 || true
           test -f Python.xcframework/build/utils.sh
           grep '__version__' Embedded/jmcomic/__init__.py
-      - name: Generate Xcode project
+      - &generate_project
+        name: Generate Xcode project
+        id: project
         run: |
           xcodebuild -version
           if ! command -v xcodegen; then
@@ -133,7 +139,60 @@ jobs:
           PYTHON
           cd ..
           xcodegen generate
+      - name: Build for physical iPhone
+        run: |
+          set -eo pipefail
+          xcodebuild -project PocketJM.xcodeproj -scheme PocketJM -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee build.log
+      - name: Verify and package
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/PocketJM.app Payload/
+          test -f Payload/PocketJM.app/Embedded/jmcomic/api.py
+          cmp Engine/pocket.py Payload/PocketJM.app/Embedded/pocket.py
+          test "$(plutil -extract CFBundleVersion raw Payload/PocketJM.app/Info.plist)" = 20
+          test -f Payload/PocketJM.app/Frameworks/Python.framework/Python
+          test -d Payload/PocketJM.app/python/lib/python3.13
+          test -f Payload/PocketJM.app/PocketLite.onnx
+          for asset in art.onnx paint.onnx sam.onnx scale.onnx; do
+            test -s "Payload/PocketJM.app/$asset"
+          done
+          plutil -lint Payload/PocketJM.app/Info.plist
+          python3 tests/verify_documents.py Payload/PocketJM.app/Info.plist
+          lipo Payload/PocketJM.app/PocketJM -verify_arch arm64
+          test "$(plutil -extract CFBundleShortVersionString raw Payload/PocketJM.app/Info.plist)" = 1.11.0
+          ditto -c -k --keepParent Payload PocketJM-1.11.0-测试版-unsigned.ipa
+          unzip -tq PocketJM-1.11.0-测试版-unsigned.ipa
+          shasum -a 256 PocketJM-1.11.0-测试版-unsigned.ipa
+      - name: Upload Pocket JM 1.11.0 测试版
+        id: package
+        uses: actions/upload-artifact@v4
+        with:
+          name: PocketJM-1.11.0-测试版
+          path: ios/PocketJM-1.11.0-测试版-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
+      - name: Link the test IPA before running tests
+        env:
+          IPA_URL: ${{ steps.package.outputs.artifact-url }}
+        run: |
+          echo "### [Pocket JM 1.11.0 测试版 · 未签名 IPA]($IPA_URL)" >> "$GITHUB_STEP_SUMMARY"
+          echo '打包和校验已完成。上传时尚未运行后续测试，结果见 tests 任务。' >> "$GITHUB_STEP_SUMMARY"
+
+  tests:
+    needs: ipa
+    runs-on: macos-26-intel
+    timeout-minutes: 75
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - *checkout_ios
+      - *download_models
+      - *select_xcode
+      - *prepare_engine
+      - *generate_project
       - name: Boot local test simulator
+        id: simulator
         run: |
           set -eo pipefail
           xcrun simctl list devices available
@@ -142,20 +201,18 @@ jobs:
           xcrun simctl boot "$ID" || xcrun simctl bootstatus "$ID" -b
       - name: Real CBZ ZIP PDF selection and relaunch
         id: picker_gate
-        # Exception limited to the first push from the diagnosed commit.
-        continue-on-error: ${{ github.event_name == 'push' && github.event.before == 'f790aec9d5e47800d3358bd915fb0855745d81e7' && github.run_attempt == '1' }}
         run: |
           set -eo pipefail
           xcrun simctl bootstatus "$SIM_ID" -b
           xcodebuild -project PocketJM.xcodeproj -scheme PocketJM -configuration Debug -destination "id=$SIM_ID" -derivedDataPath sim -parallel-testing-enabled NO -only-testing:PickerUITests/PickerUITests/testSelectExportedBooksAndReopenShelf -resultBundlePath PickerGate.xcresult ONLY_ACTIVE_ARCH=YES test | tee picker-gate.log
           grep -E 'testSelectExportedBooksAndReopenShelf.*passed' picker-gate.log
       - name: Check isolated UI outcome and reset the disposable simulator
+        if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
         env:
           RESULT: ${{ steps.picker_gate.outcome }}
         run: |
           set -eo pipefail
           if [[ "$RESULT" == failure ]]; then
-            # Do not waive compile, simulator startup, missing test or infrastructure errors.
             grep -E "Test Case .*testSelectExportedBooksAndReopenShelf.* failed \(" picker-gate.log
             grep -E 'Executed 1 test, with [1-9][0-9]* failures? \(' picker-gate.log
             echo "::warning::导入界面测试未通过，本包仅供真机验证"
@@ -164,20 +221,50 @@ jobs:
           # Fresh shelf for the full suite on this ephemeral GitHub simulator.
           xcrun simctl uninstall "$SIM_ID" app.pocketjm.reader
       - name: Run offline planning and transfer checks
+        id: offline
+        if: ${{ !cancelled() && steps.project.outcome == 'success' }}
         run: |
           python3 -m unittest discover -s tests -v
+      - name: Benchmark chapter planning
+        id: chapters
+        if: ${{ !cancelled() && steps.project.outcome == 'success' }}
+        run: |
           python3 tests/benchmark_chapters.py
+      - name: Benchmark download I/O
+        id: download_io
+        if: ${{ !cancelled() && steps.project.outcome == 'success' }}
+        run: |
           python3 tests/benchmark_download_io.py
+      - name: Benchmark manifest updates
+        id: manifest
+        if: ${{ !cancelled() && steps.project.outcome == 'success' }}
+        run: |
           python3 tests/benchmark_manifest.py
       - name: Test automatic route selection
+        id: routes
+        if: ${{ !cancelled() && steps.project.outcome == 'success' }}
         run: |
           swiftc -parse-as-library -D ROUTE_TEST PocketJM/Routes.swift -o "$RUNNER_TEMP/routes"
           "$RUNNER_TEMP/routes"
+      - name: Test scheduler handoffs
+        id: window
+        if: ${{ !cancelled() && steps.project.outcome == 'success' }}
+        run: |
           swiftc -parse-as-library PocketJM/TransferWindow.swift tests/TransferWindowTests.swift -o "$RUNNER_TEMP/window"
           "$RUNNER_TEMP/window"
+      - name: Check document declarations
+        id: documents
+        if: ${{ !cancelled() && steps.project.outcome == 'success' }}
+        run: |
           python3 tests/verify_documents.py PocketJM-Info.plist
+      - name: Check source UI text
+        id: source
+        if: ${{ !cancelled() && steps.project.outcome == 'success' }}
+        run: |
           if grep -F "站点首页" PocketJM/Source.swift; then exit 1; fi
       - name: Run offline CPython integration on iOS
+        id: integration
+        if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
         run: |
           set -eo pipefail
           xcodebuild -project PocketJM.xcodeproj -scheme PocketJM -configuration Debug -destination "id=$SIM_ID" -derivedDataPath sim ONLY_ACTIVE_ARCH=YES build | tee sim.log
@@ -204,11 +291,16 @@ jobs:
           done
       - name: Verify opening, cancelling and reopening the system picker
         id: picker_suite
+        if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
         run: |
           set -eo pipefail
           xcrun simctl terminate "$SIM_ID" app.pocketjm.reader || true
           xcodebuild -project PocketJM.xcodeproj -scheme PocketJM -configuration Debug -destination "id=$SIM_ID" -derivedDataPath sim -parallel-testing-enabled NO -only-testing:PickerUITests/PickerUITests/testOpenCancelAndReopenPicker -resultBundlePath PickerSuite.xcresult ONLY_ACTIVE_ARCH=YES test | tee picker-test.log
           grep -E 'testOpenCancelAndReopenPicker.*passed' picker-test.log
+      - name: Verify both transports and 10 handoffs on local HTTPS
+        id: transports
+        if: ${{ !cancelled() && steps.simulator.outcome == 'success' }}
+        run: bash tests/run_transfers.sh
       - name: Keep failed picker screenshots, hierarchy and test logs
         if: ${{ !cancelled() && (steps.picker_gate.outcome == 'failure' || steps.picker_suite.outcome == 'failure') }}
         uses: actions/upload-artifact@v4
@@ -221,35 +313,33 @@ jobs:
             ios/picker-test.log
           include-hidden-files: true
           retention-days: 7
-      - name: Verify both transports and 10 handoffs on local HTTPS
-        run: bash tests/run_transfers.sh
-      - name: Build for physical iPhone
+      - name: Report test outcomes
+        if: ${{ always() }}
+        working-directory: .
         run: |
-          set -eo pipefail
-          xcodebuild -project PocketJM.xcodeproj -scheme PocketJM -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee build.log
-      - name: Verify and package
-        run: |
-          mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/PocketJM.app Payload/
-          test -f Payload/PocketJM.app/Embedded/jmcomic/api.py
-          cmp Engine/pocket.py Payload/PocketJM.app/Embedded/pocket.py
-          test "$(plutil -extract CFBundleVersion raw Payload/PocketJM.app/Info.plist)" = 20
-          test -f Payload/PocketJM.app/Frameworks/Python.framework/Python
-          test -d Payload/PocketJM.app/python/lib/python3.13
-          test -f Payload/PocketJM.app/PocketLite.onnx
-          for asset in art.onnx paint.onnx sam.onnx scale.onnx; do
-            test -s "Payload/PocketJM.app/$asset"
-          done
-          plutil -lint Payload/PocketJM.app/Info.plist
-          python3 tests/verify_documents.py Payload/PocketJM.app/Info.plist
-          lipo Payload/PocketJM.app/PocketJM -verify_arch arm64
-          test "$(plutil -extract CFBundleShortVersionString raw Payload/PocketJM.app/Info.plist)" = 1.11.0
-          ditto -c -k --keepParent Payload PocketJM-1.11.0-unsigned.ipa
-          unzip -tq PocketJM-1.11.0-unsigned.ipa
-          shasum -a 256 PocketJM-1.11.0-unsigned.ipa
-      - uses: actions/upload-artifact@v4
-        with:
-          name: PocketJM-1.11.0-${{ github.event.before == 'f790aec9d5e47800d3358bd915fb0855745d81e7' && github.run_attempt == '1' && '导入界面测试未通过' || 'Candidate' }}
-          path: ios/PocketJM-1.11.0-unsigned.ipa
-          if-no-files-found: error
-          retention-days: 14
+          report() {
+            case "$2" in
+              success) result=通过 ;;
+              failure) result=未通过 ;;
+              cancelled) result=已取消 ;;
+              *) result=未运行 ;;
+            esac
+            printf '| %s | %s |\n' "$1" "$result"
+          }
+          {
+            echo '### Pocket JM 1.11.0 测试版'
+            echo '| 检查项目 | 结果 |'
+            echo '| --- | --- |'
+            report 'CBZ、ZIP、PDF 选择、入库及重启' '${{ steps.picker_gate.outcome }}'
+            report '离线规划及传输单元测试' '${{ steps.offline.outcome }}'
+            report '章节准备基准' '${{ steps.chapters.outcome }}'
+            report '下载读写基准' '${{ steps.download_io.outcome }}'
+            report '清单写入基准' '${{ steps.manifest.outcome }}'
+            report '自动选线' '${{ steps.routes.outcome }}'
+            report '下载调度与交接' '${{ steps.window.outcome }}'
+            report '文档类型声明' '${{ steps.documents.outcome }}'
+            report '下载入口文案' '${{ steps.source.outcome }}'
+            report 'iOS 模拟器 CPython 集成' '${{ steps.integration.outcome }}'
+            report '选择器打开、取消及重开' '${{ steps.picker_suite.outcome }}'
+            report '本地 HTTPS 双通道与 10 次切换' '${{ steps.transports.outcome }}'
+          } >> "$GITHUB_STEP_SUMMARY"
