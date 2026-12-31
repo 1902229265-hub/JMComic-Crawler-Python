@@ -58,7 +58,10 @@ private final class IncomingComic {
         if directory != true, let size = values?.fileSize {
             display += " · " + ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
         }
-        return (directory, display + " · 类型 " + type, display)
+        let bytes = values?.fileSize.map { String($0) } ?? "未知"
+        let scope = granted ? "已取得" : "未取得或不需要"
+        let summary = "\(kind) · UTType=\(type) · 字节=\(bytes) · 安全作用域=\(scope)"
+        return (directory, summary, display)
     }
 }
 
@@ -122,12 +125,18 @@ struct Home: View {
         }
         pendingPicker = nil
         selection = nil
+        let elapsed = String(format: "%.2f 秒", Date().timeIntervalSince(request.started))
         guard let result else {
-            diagnostics.record(request.id, "收到取消回调，未选中内容")
+            diagnostics.record(request.id, "收到取消回调 · 未选中内容，无法获取文件类型 · 等待 " + elapsed)
             if noticeID == request.id { importStatus = request.kind.emptyMessage }
             return
         }
-        diagnostics.record(request.id, "已收到 didPickDocumentsAt 回调")
+        switch result {
+        case .success:
+            diagnostics.record(request.id, "已收到 didPickDocumentsAt · 选中 1 项 · 等待 " + elapsed)
+        case .failure(let error):
+            diagnostics.record(request.id, "已收到 didPickDocumentsAt · 结果无效 · " + PickerDiagnostics.reason(error) + " · 等待 " + elapsed)
+        }
         receive(result, id: request.id, request: request)
     }
     @MainActor private func pickerClosed() {
@@ -167,6 +176,7 @@ struct Home: View {
         readingSince = Date()
         importStatus = "正在读取「\(entry.url.lastPathComponent)」…"
         working = entry.request?.asCopy == true ? "已收到副本，正在读取文件信息…" : "正在读取文件信息…"
+        diagnostics.record(entry.id, "开始读取文件类型和大小")
         let task = Task.detached(priority:.userInitiated) { () throws -> Book in
             let info = entry.metadata()
             await MainActor.run {
@@ -178,6 +188,7 @@ struct Home: View {
                 guard let directory = info.directory else { throw Issue("无法识别文件或目录，请确认已下载并允许访问") }
                 try request.kind.check(isDirectory: directory)
             }
+            await MainActor.run { diagnostics.record(entry.id, "开始解析、完整性检查和入库") }
             return try Shelf.importFile(entry.url)
         }
         importTask = task
@@ -311,7 +322,7 @@ struct Home: View {
             }
         }
         .sheet(item: $selection, onDismiss: pickerClosed) { request in
-            PickerSheet(request: request) { result in
+            PickerSheet(request: request, diagnostics: diagnostics) { result in
                 finishPicker(request, result)
             }.id(request.id)
         }

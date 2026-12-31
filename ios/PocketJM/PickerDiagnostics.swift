@@ -17,7 +17,7 @@ final class PickerDiagnostics: ObservableObject {
 
     func record(_ id: UUID, _ event: String) {
         let time = Date().formatted(date: .abbreviated, time: .standard)
-        let line = "[\(time)] \(id.uuidString.prefix(8))  \(event)"
+        let line = "[\(time)] \(DiagnosticBuild.label) · \(id.uuidString.prefix(8))  \(event)"
         lines = Array((lines + [line]).suffix(Self.limit))
         defaults.set(lines, forKey: Self.key)
     }
@@ -28,10 +28,7 @@ final class PickerDiagnostics: ObservableObject {
     }
 
     var report: String {
-        let bundle = Bundle.main
-        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
-        let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
-        return "Pocket JM \(version) (\(build)) · iOS \(UIDevice.current.systemVersion) · 导入诊断\n"
+        DiagnosticBuild.header + " · 导入诊断 · 未标版本的是旧记录\n"
             + lines.joined(separator: "\n")
     }
 
@@ -68,6 +65,7 @@ struct PickerDiagnosticsView: View {
         NavigationStack {
             List {
                 Section {
+                    Text(DiagnosticBuild.header).font(.footnote)
                     Toggle("复制后导入", isOn: $copyFiles)
                         .accessibilityIdentifier("import.copy")
                     Toggle("兼容其他文件类型", isOn: $compatibility)
@@ -92,7 +90,7 @@ struct PickerDiagnosticsView: View {
                 } header: {
                     Text("最近 120 条 · 新记录在前")
                 } footer: {
-                    Text("同一操作使用相同编号。仅在本机记录，不保存文件名或路径。系统未将文件交给本应用时，无法记录外部分享。")
+                    Text("同一操作使用相同编号。未标版本的是旧记录。仅在本机记录，不保存文件名或路径。文件为灰色时，系统不会返回该文件的类型。外部分享只有交给本应用后才能记录。")
                 }
             }
             .navigationTitle("导入诊断")

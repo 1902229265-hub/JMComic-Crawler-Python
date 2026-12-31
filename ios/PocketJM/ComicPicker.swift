@@ -43,7 +43,7 @@ struct PickerRequest: Identifiable {
 
     var description: String {
         let source = kind == .file ? "导入文件" : "导入图片文件夹"
-        return "\(source) · asCopy=\(asCopy) · \(types.map(\.identifier).joined(separator: ", "))"
+        return "\(source) · asCopy=\(asCopy) · allowedContentTypes=\(types.map(\.identifier).joined(separator: ", "))"
     }
 }
 
@@ -51,6 +51,7 @@ struct PickerRequest: Identifiable {
 // while waiting, so show the real wait time, never an estimated percentage.
 struct PickerSheet: View {
     let request: PickerRequest
+    let diagnostics: PickerDiagnostics
     let finish: (Result<URL, Error>?) -> Void
 
     var body: some View {
@@ -73,18 +74,24 @@ struct PickerSheet: View {
                 }
             }.padding(.horizontal).padding(.vertical, 10)
             Divider()
-            ComicPicker(request: request, finish: finish)
+            ComicPicker(request: request, diagnostics: diagnostics, finish: finish)
         }
     }
 }
 
 struct ComicPicker: UIViewControllerRepresentable {
     let request: PickerRequest
+    let diagnostics: PickerDiagnostics
     let finish: (Result<URL, Error>?) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(finish) }
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        Self.controller(request, delegate: context.coordinator)
+        let picker = Self.controller(request, delegate: context.coordinator)
+        // Record the exact immutable arguments supplied to UIKit. Publish only
+        // after the SwiftUI view update, without inspecting the user's files.
+        let configuration = "系统选择器已创建 · \(request.description) · 兼容类型=\(request.types.contains(.data))"
+        Task { @MainActor in diagnostics.record(request.id, configuration) }
+        return picker
     }
     func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
 
