@@ -1,5 +1,6 @@
 #if targetEnvironment(simulator)
 import UIKit
+import Darwin
 
 // No delegate injection. Only create exports and point the native picker to their folder.
 enum PickerFixtures {
@@ -8,7 +9,7 @@ enum PickerFixtures {
         return FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0]
             .appendingPathComponent("PJExports",isDirectory:true)
     }
-    @MainActor static func prepareIfRequested() throws {
+    @MainActor static func prepareIfRequested() async throws {
         guard let directory else { return }
         let fm = FileManager.default
         try fm.createDirectory(at:directory,withIntermediateDirectories:true)
@@ -30,6 +31,42 @@ enum PickerFixtures {
             defer { try? fm.removeItem(at:output.deletingLastPathComponent()) }
             try fm.copyItem(at:output,to:dest)
         }
+        try await Task.detached(priority: .userInitiated) {
+            try makeLargeZIP(in: directory)
+        }.value
+    }
+
+    // A real exported book, not a small ZIP with trailing padding. The app's
+    // export uses stored PNGs, so 12 RGB images total about 79.6 decimal MB.
+    private static func makeLargeZIP(in directory: URL) throws {
+        let title = "PJLargeZIP"
+        let destination = directory.appendingPathComponent(title + ".zip")
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destination.path) { return }
+        let width = 1600, height = 1382
+        var rgb = Data(count: width * height * 3)
+        rgb.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            if let base = bytes.baseAddress { arc4random_buf(base, bytes.count) }
+        }
+        guard let provider = CGDataProvider(data: rgb as CFData),
+              let image = CGImage(width: width, height: height, bitsPerComponent: 8,
+                                  bitsPerPixel: 24, bytesPerRow: width * 3,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                                  provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent),
+              let png = UIImage(cgImage: image).pngData() else { throw Issue("无法生成大文件测试图片") }
+        var book = try Shelf.create(title)
+        defer { try? fm.removeItem(at: book.folder) }
+        for index in 0..<12 {
+            try book.validateAndStore(png, at: index)
+            book.count += 1
+        }
+        let archive = try book.imageArchive(cbz: false)
+        defer { try? fm.removeItem(at: archive.deletingLastPathComponent()) }
+        let bytes = try archive.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard (75_000_000...86_000_000).contains(bytes) else { throw Issue("大文件测试样本尺寸异常 \(bytes)") }
+        print("Large ZIP fixture: \(bytes) bytes")
+        try fm.copyItem(at: archive, to: destination)
     }
 }
 #endif

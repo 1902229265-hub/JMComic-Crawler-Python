@@ -6,19 +6,42 @@ final class PickerUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
-        for entry in ["import.file","import.folder","import.file"] {
+        for (index, entry) in ["import.file","import.folder","import.file"].enumerated() {
+            if index == 2 {
+                let diagnostics = app.buttons["import.diagnostics"]
+                XCTAssertTrue(diagnostics.waitForExistence(timeout: 10))
+                diagnostics.tap()
+                let copy = app.switches["import.copy"]
+                XCTAssertTrue(copy.waitForExistence(timeout: 10))
+                XCTAssertEqual(copy.value as? String, "1")
+                copy.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+                XCTAssertEqual(copy.value as? String, "0")
+                XCTAssertTrue(app.buttons["import.shareLog"].waitForExistence(timeout: 10))
+                app.buttons["import.closeLog"].tap()
+            }
             let button = app.buttons[entry]
             XCTAssertTrue(button.waitForExistence(timeout: 20))
             button.tap()
+            let kind = entry == "import.file" ? "file" : "folder"
+            XCTAssertTrue(app.staticTexts["picker." + kind].waitForExistence(timeout: 15))
+            if index == 2 { XCTAssertTrue(app.staticTexts["原地读取"].waitForExistence(timeout: 10)) }
             // Verify the system sheet actually appeared, not just a state change.
-            let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["Cancel","Close","取消","关闭"])).firstMatch
+            // iOS exposes the folder picker's close control as Other, not Button.
+            let cancel = app.descendants(matching: .any).matching(
+                NSPredicate(format: "label IN %@", ["Cancel","Close","取消","关闭"])).firstMatch
             guard cancel.waitForExistence(timeout: 25) else {
                 XCTFail("System picker did not appear for \(entry): \(app.debugDescription)")
                 return
             }
-            cancel.tap()
+            if cancel.elementType == .other {
+                cancel.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            } else { cancel.tap() }
             let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: cancel)
             XCTAssertEqual(XCTWaiter.wait(for:[gone],timeout:10), .completed)
+            let status = app.staticTexts["import.status"]
+            let notice = XCTNSPredicateExpectation(predicate: NSPredicate(
+                format: "exists == true AND label CONTAINS %@", kind == "file" ? "未选中可导入的文件" : "未选中图片文件夹"), object: status)
+            XCTAssertEqual(XCTWaiter.wait(for: [notice], timeout: 10), .completed)
         }
     }
 }
@@ -30,7 +53,7 @@ extension PickerUITests {
         let app = XCUIApplication()
         app.launchArguments = ["-AppleLanguages", "(en)", "-AppleLocale", "en_US", "--picker-fixtures"]
         app.launch()
-        let titles = ["PJTestCBZ", "PJTestZIP", "PJTestPDF"]
+        let titles = ["PJTestCBZ", "PJTestZIP", "PJTestPDF", "PJLargeZIP"]
         // Files exposes both a Cell ("PJExports, Folder") and a separate
         // StaticText for its editable name. Never use the latter as a tap target.
         let files = app.collectionViews["File View"].cells
@@ -105,6 +128,7 @@ extension PickerUITests {
             XCTAssertTrue(button.waitForExistence(timeout:30))
             XCTAssertFalse(app.staticTexts["book."+title].exists)
             button.tap()
+            XCTAssertTrue(app.staticTexts["picker.file"].waitForExistence(timeout: 15))
             guard openExports(for:title) else {
                 report("Cannot confirm PJExports after two attempts for \(title)")
                 return
@@ -135,5 +159,10 @@ extension PickerUITests {
             XCTAssertTrue(row.waitForExistence(timeout:10),"Missing after restart \(title) \(app.debugDescription)")
             print("Relaunched shelf contains \(title)")
         }
+        if !app.buttons["import.diagnostics"].isHittable { app.swipeDown() }
+        app.buttons["import.diagnostics"].tap()
+        XCTAssertTrue(app.buttons["import.shareLog"].waitForExistence(timeout: 15))
+        let result = app.staticTexts.matching(NSPredicate(format: "label CONTAINS '导入成功' AND label CONTAINS '12 页'")).firstMatch
+        XCTAssertTrue(result.waitForExistence(timeout: 10))
     }
 }
