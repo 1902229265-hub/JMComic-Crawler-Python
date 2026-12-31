@@ -277,11 +277,20 @@ class Progress(jm.JmDownloader):
     def download_by_image_detail(self,image):
         window.enter()
         ok=False
+        trace = getattr(_pocket, 'trace_position', None)
         try:
+            if trace is not None:
+                # One chapter is active at a time. No book or chapter IDs.
+                try:
+                    trace(len(self.layout), image.index)
+                except (AttributeError, TypeError, OverflowError):
+                    trace(0, 0)
             result=self.save_page(image)
             ok=True
             return result
         finally:
+            if trace is not None:
+                trace(0, 0)
             window.leave(ok)
 
     def save_page(self,image):

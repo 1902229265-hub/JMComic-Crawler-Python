@@ -253,6 +253,7 @@ enum LocalEngine {
 struct AddOnline: View {
     let initial:String
     @State private var code = ""
+    @State private var showingDownloadLog = false
     @ObservedObject private var background = BackgroundDownloads.shared
     @AppStorage("downloadInBackground") private var backgroundEnabled = true
     @AppStorage("downloadHybrid") private var hybrid = true
@@ -389,7 +390,15 @@ struct AddOnline: View {
                     Text("下载完成后可离线阅读，也可在书架菜单导出 PDF。").foregroundStyle(.secondary)
                 }.font(.footnote)
             }.navigationTitle("编号下载")
-            .toolbar { Button("关闭") { dismiss() }.disabled(job != nil) }
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("下载诊断") { showingDownloadLog = true }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("关闭") { dismiss() }.disabled(job != nil)
+                }
+            }
+            .sheet(isPresented: $showingDownloadLog) { DownloadDiagnosticsView() }
             .interactiveDismissDisabled(job != nil)
             .onAppear { if code.isEmpty { code = initial }; editing = initial.isEmpty; DispatchQueue.global(qos:.userInitiated).async { PJWarm() } }
             .task {

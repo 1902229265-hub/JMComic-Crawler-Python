@@ -53,6 +53,14 @@ static PyObject *aes(PyObject *s,PyObject *args) {
     if (status!=kCCSuccess || written!=m) {Py_DECREF(out);return fail("Invalid response");}
     return out;
 }
+// Per-worker context for the legacy foreground transport. Never pass request
+// headers, paths, payloads, cookie values or NSError.userInfo to observers.
+static NSString *traceBatch;
+static _Thread_local int traceChapter, tracePage;
+static PyObject *tracePosition(PyObject *s, PyObject *args) {
+    if (!PyArg_ParseTuple(args,"ii",&traceChapter,&tracePage)) return NULL;
+    Py_RETURN_NONE;
+}
 static PyObject *httpCall(PyObject *s,PyObject *args) {
     @autoreleasepool {
         const char *method,*address,*headers,*payload;
@@ -83,6 +91,20 @@ static PyObject *httpCall(PyObject *s,PyObject *args) {
         [task resume];
         dispatch_semaphore_wait(done,DISPATCH_TIME_FOREVER);
         Py_END_ALLOW_THREADS
+        if (problem || !resp || resp.statusCode >= 400 || (page && tracePage > 0)) {
+            NSURL *failed=problem.userInfo[NSURLErrorFailingURLErrorKey];
+            NSError *cause=problem.userInfo[NSUnderlyingErrorKey];
+            NSString *last=[failed isKindOfClass:NSURL.class] ? failed.host : resp.URL.host;
+            NSMutableDictionary *event=[@{@"batch":traceBatch ?: @"-",
+                @"chapter":@(traceChapter), @"page":@(tracePage), @"media":@(page),
+                @"requested":url.host ?: @"", @"last":last ?: @"",
+                @"status":@(resp.statusCode)} mutableCopy];
+            if (problem) event[@"error"]=[NSError errorWithDomain:problem.domain code:problem.code userInfo:nil];
+            if ([cause isKindOfClass:NSError.class])
+                event[@"cause"]=[NSError errorWithDomain:cause.domain code:cause.code userInfo:nil];
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"app.pocketjm.http.diagnostic"
+                object:nil userInfo:event];
+        }
         if (problem || !resp || data.length>33554432) {
             PyObject *detail=Py_BuildValue("(is)",(int)(problem ? problem.code : -1103),"transport");
             PyErr_SetObject(PyExc_OSError,detail);Py_DECREF(detail);return NULL;
@@ -163,6 +185,7 @@ static PyObject *sample(PyObject *s,PyObject *a) {
     }
 }
 static PyMethodDef methods[]={
+    {"trace_position",tracePosition,METH_VARARGS,NULL},
     {"http",httpCall,METH_VARARGS,NULL},{"aes",aes,METH_VARARGS,NULL},
     {"dimensions",dimensions,METH_VARARGS,NULL},{"render",render,METH_VARARGS,NULL},
     {"sample",sample,METH_NOARGS,NULL},{"cancelled",cancelled,METH_NOARGS,NULL},
@@ -209,6 +232,7 @@ void PJWarm(void) {
 NSString *PJRun(NSString *code,NSString *directory,int mode) {
     atomic_store(&stopped,false);
     @synchronized ([NSBundle mainBundle]) {
+        traceBatch=[NSUUID.UUID.UUIDString substringToIndex:8];
         began=NSProcessInfo.processInfo.systemUptime;
         atomic_store(&stage,0);atomic_store(&firstMillis,0);
         atomic_store(&pageCount,0);

@@ -174,6 +174,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
 
     private init(_ ignored: Void) {
         super.init()
+        _ = DownloadDiagnostics.shared
         isInBackground = UIApplication.shared.applicationState == .background
         busy = true
         let launchStarted = ProcessInfo.processInfo.systemUptime
@@ -187,6 +188,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 let loaded = try await Task.detached(priority:.utility) { try Self.loadSavedJob() }.value
                 job = loaded
                 if let loaded {
+                    DownloadDiagnostics.shared.inventory(loaded, event: "打开已有任务")
                     window.configure(mode:loaded.hybridMode,background:isInBackground)
                     needsRecoveryScan = loaded.hybridMode != nil && !loaded.paused
                     storedBytes = loaded.sizes.values.reduce(0,+)
@@ -430,6 +432,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         }
     }
     func enteredBackground() {
+        DownloadDiagnostics.shared.flush()
         guard !isInBackground else { return }
         isInBackground = true
         window.setBackground(true)
@@ -611,6 +614,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     }
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        DownloadDiagnostics.shared.flush()
         guard sessionStorage === session else { return }
         // The app delegate supplies a handler for a background wake; an
         // ordinary foreground completion has no handler and must not be
@@ -623,6 +627,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
 
     func urlSession(_ session:URLSession,didBecomeInvalidWithError error:Error?) {
         if directStorage === session {
+            if let error { DownloadDiagnostics.shared.sessionError(error, stage: "混合前台会话失效") }
             directStorage = nil
             let lost = window.foreground
             for (index,task) in lost {
@@ -648,6 +653,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         window.clearSystem()
         recoveryNeeded = job != nil && job?.paused == false
         if let error {
+            DownloadDiagnostics.shared.sessionError(error, stage: "系统后台会话失效")
             let detail = error as NSError
             message = "后台会话失效（\(detail.domain) \(detail.code)），已保留页面"
             logger.error("Background invalidation code=\(detail.code)")
@@ -883,6 +889,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
             message = "等待当前图片还原完成后续传…"
             return
         }
+        DownloadDiagnostics.shared.inventory(current, event: "手动续传前")
         if current.planComplete == false {
             continuePlanning(current.code,id:current.id,startedAt:current.startedAt ?? Date())
             return
@@ -907,6 +914,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 let stale = current.pages.indices.filter {
                     local.0.sizes[$0] == nil && ["HTTP 404","HTTP 410"].contains(current.failures[$0] ?? "")
                 }
+                DownloadDiagnostics.shared.resumePlan(local.0, refreshed: stale)
                 if !stale.isEmpty {
                     message = "正在刷新 \(stale.count) 个失效页面的所属章节…"
                     let updated = try await Task.detached(priority:.userInitiated) {
@@ -929,6 +937,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                         let old = current.pages[index]
                         guard let new = byIdentity[old.identity], new.scramble == old.scramble,
                               new.suffix == old.suffix, new.decode == old.decode else { throw Issue("页序或还原参数发生变化，已保留原任务") }
+                        DownloadDiagnostics.shared.refreshed(current.id, page: index, old: URL(string: old.url), new: URL(string: new.url))
                         refreshed[index] = new
                     }
                     job?.pages = refreshed
@@ -951,7 +960,10 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 message = String(format:"已核对 %d 页 · 准备 %.2f 秒，续传缺页",local.0.sizes.count,elapsed)
                 speed.reset(ProcessInfo.processInfo.systemUptime,storedBytes,local.0.sizes.count)
                 scheduleMissing(reset:true)
-            } catch { message = error.localizedDescription }
+            } catch {
+                DownloadDiagnostics.shared.sessionError(error, stage: "续传准备失败")
+                message = error.localizedDescription
+            }
         }
     }
 
@@ -1024,6 +1036,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         task.taskDescription = "\(job.id.uuidString):\(index)"
         let now = ProcessInfo.processInfo.systemUptime
         guard window.claim(index,task.taskIdentifier,lane,now:now) else { task.cancel(); return }
+        DownloadDiagnostics.shared.submitting(job.id, index: index, target: target)
         self.job?.attempts[index,default:0] += 1
         if delayed { task.earliestBeginDate = Date().addingTimeInterval(3 * Double(self.job?.attempts[index] ?? 1)) }
         if job.firstSubmittedAt == nil {
@@ -1165,6 +1178,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         let ns = error as NSError?
         let disconnected = ns?.domain == NSURLErrorDomain && ns?.code == NSURLErrorBackgroundSessionWasDisconnected
         if disconnected { recoveryNeeded = true; logger.error("Background transfer disconnected code=\(ns?.code ?? 0)") }
+        var diagnosticRetry = false
         // A successful transfer has already atomically persisted its size.
         // Only failed completions need to change the on-disk manifest.
         if job.sizes[index] == nil {
@@ -1172,6 +1186,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
             else if job.failures[index] == nil { self.job?.failures[index] = error?.localizedDescription ?? "未保存图片" }
             if connected, !connecting, !disconnected, Self.shouldRetry(paused:job.paused,storageFailed:storageFailed,attempts:job.attempts[index] ?? 0,
                                 httpTransient:candidate,priorFailure:job.failures[index] != nil,error:error as NSError?) {
+                diagnosticRetry = true
                 self.job?.failures.removeValue(forKey: index)
                 persistProgress()
                 enqueue(index, delayed: true)
@@ -1179,7 +1194,9 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                 persistProgress()
             }
         }
+        DownloadDiagnostics.shared.completed(task, job: job, index: index, lane: lane, error: error, retry: diagnosticRetry)
         if active == 0 && pendingSubmission.isEmpty {
+            DownloadDiagnostics.shared.flush()
             _ = persist()
             if recoveryNeeded, automaticRecoveryAttempts < 1, !automaticReconnectAttempted, !connecting, !busy, UIApplication.shared.applicationState == .active {
                 automaticReconnectAttempted = true
