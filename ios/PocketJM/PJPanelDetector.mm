@@ -107,8 +107,16 @@ struct RunBuffers {
         return valid ? static_cast<const float *>(p) : nullptr;
     }
 };
+static NSArray<NSValue *> *valuesFor(const Boxes &boxes) {
+    NSMutableArray<NSValue *> *result=[NSMutableArray arrayWithCapacity:boxes.size()];
+    for(auto q:boxes) {
+        CGRect rect=CGRectMake(q.l/300.,q.t/425.,q.length(0)/300.,q.length(1)/425.);
+        [result addObject:[NSValue valueWithCGRect:rect]];
+    }
+    return result;
+}
 static Boxes detect(const OrtApi *ort,OrtSession *session,OrtRunOptions *request,
-                    CGImageRef page,double deadline){
+                    CGImageRef page,double deadline,PJPanelRequest *plan){
     vector<float> rgb;
     Gray gray;
     if(!inputs(page,rgb,gray)||uptime()>=deadline) return {};
@@ -137,7 +145,16 @@ static Boxes detect(const OrtApi *ort,OrtSession *session,OrtRunOptions *request
         if(score>=.4) raw.push_back({q,score});
         if(caption>=.5) text.push_back(q);
     }
-    return pjpanels::windows(raw,text,gray);
+    double begin=uptime();
+    int kind=0;
+    auto views=pjpanels::windows(raw,text,gray,plan.orderMode,plan.leftFirst,&kind);
+    plan.layoutKind=kind;
+    plan.bodyPage=views.size()>=2 && (kind==2 || (kind==1 && !text.empty()));
+    // Both options keep the existing seam and missing-ink checks. One model pass.
+    if(kind==3 && plan.orderMode==0)
+        plan.rowViews=valuesFor(pjpanels::windows(raw,text,gray,1,plan.leftFirst));
+    plan.layoutMS=(uptime()-begin)*1000;
+    return views;
 }
 }
 
@@ -203,14 +220,9 @@ static Boxes detect(const OrtApi *ort,OrtSession *session,OrtRunOptions *request
         if(![self openSession]) return @[];
         OrtRunOptions *run=[request start:_ort until:deadline];
         if(!run) return @[];
-        auto boxes=detect(_ort,_session,run,page,deadline);
-        if(boxes.size()<2||uptime()>=deadline) return @[];
-        NSMutableArray<NSValue *> *result=[NSMutableArray arrayWithCapacity:boxes.size()];
-        for(auto q:boxes) {
-            CGRect rect=CGRectMake(q.l/300.,q.t/425.,q.length(0)/300.,q.length(1)/425.);
-            [result addObject:[NSValue valueWithCGRect:rect]];
-        }
-        return result;
+        auto boxes=detect(_ort,_session,run,page,deadline,request);
+        if(uptime()>=deadline) return @[];
+        return valuesFor(boxes);
     } catch (...) {
         return @[];
     }

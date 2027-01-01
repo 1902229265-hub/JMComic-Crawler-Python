@@ -147,7 +147,7 @@ inline Frames prepare(const Frames &raw,const Boxes &text,const Gray &im) {
 }
 
 // Recursive horizontal gutters first, right column first for vertical cuts.
-inline IDs split(const Frames &f,const IDs &ids) {
+inline IDs split(const Frames &f,const IDs &ids,bool ltr=false) {
     if(ids.size()<2) return ids;
     using Cost=std::tuple<int,double,double,int>;
     Cost best{3,0,0,0};
@@ -169,16 +169,16 @@ inline IDs split(const Frames &f,const IDs &ids) {
             if(cost<best) {
                 best=cost;
                 before.assign(z.begin(),cut); after.assign(cut,z.end());
-                if(!d) before.swap(after);
+                if(!d&&!ltr) before.swap(after);
             }
         }
     }
-    auto first=split(f,before),last=split(f,after);
+    auto first=split(f,before,ltr),last=split(f,after,ltr);
     first.insert(first.end(),last.begin(),last.end());
     return first;
 }
 struct Role { IDs parents; bool first=false; };
-inline IDs relations(const Frames &f,const Gray &im) {
+inline IDs relations(const Frames &f,const Gray &im,bool ltr=false) {
     int n=int(f.size());
     vector<Role> roles(n);
     for(int i=0;i<n;i++){
@@ -220,7 +220,7 @@ inline IDs relations(const Frames &f,const Gray &im) {
     }
     IDs roots,pending;
     for(int i=0;i<n;i++) (roles[i].parents.empty()?roots:pending).push_back(i);
-    IDs seq=split(f,roots);
+    IDs seq=split(f,roots,ltr);
     while(!pending.empty()){
         IDs ready,rest;
         for(int i:pending){
@@ -232,7 +232,7 @@ inline IDs relations(const Frames &f,const Gray &im) {
         }
         if(ready.empty()) return {};
         vector<IDs> slots(seq.size()+1);
-        for(int i:split(f,ready)){
+        for(int i:split(f,ready,ltr)){
             int low=int(seq.size()),high=-1;
             for(int j:roles[i].parents) {
                 int ix=int(std::find(seq.begin(),seq.end(),j)-seq.begin());
@@ -336,11 +336,103 @@ inline bool missingInk(const Boxes &views,const Gray &im){
     }
     return false;
 }
+// mode: 0 automatic, 1 rows, 2 columns. Evidence: 0 excluded, 1 ordinary,
+// 2 strong two-column page, 3 incomplete grid (requires a book vote).
+inline IDs ordered(const Frames &f,const Gray &im,int mode,bool ltr,int &kind) {
+    kind=0;
+    auto normal=relations(f,im,ltr);
+    if(normal.size()<2) return {};
+    if(normal.size()>=3) kind=1;
+    IDs left,right,breaks;
+    double lo=300,hi=0;
+    for(auto &v:f){lo=std::min(lo,v.box.l);hi=std::max(hi,v.box.r);}
+    double middle=(lo+hi)/2, width=hi-lo;
+    for(int i:normal){
+        Box b=f[i].box;
+        if(b.l<middle-.17*width && b.r>middle+.17*width) breaks.push_back(i);
+        else (b.center(0)<middle?left:right).push_back(i);
+    }
+    if(left.empty()||right.empty()) return normal;
+    auto top=[&](int a,int b){return f[a].box.t<f[b].box.t;};
+    for(auto *group:{&left,&right,&breaks}) std::stable_sort(group->begin(),group->end(),top);
+    double maxL=0,minR=300,minW=300,maxW=0,minH=425,maxH=0;
+    for(auto *group:{&left,&right}){
+        double bottom=-425,low=300,high=0;
+        for(int i:*group){
+            Box b=f[i].box;
+            // Interlocking rows and nested inserts stay with the b24 logic.
+            if(b.t<bottom-2) return normal;
+            bottom=b.b;
+            low=std::min(low,b.center(0)); high=std::max(high,b.center(0));
+            if(group==&left) maxL=std::max(maxL,b.r);
+            else minR=std::min(minR,b.l);
+            minW=std::min(minW,b.length(0)); maxW=std::max(maxW,b.length(0));
+            minH=std::min(minH,b.length(1)); maxH=std::max(maxH,b.length(1));
+        }
+        if(mode!=2 && high-low>.07*width) return normal;
+    }
+    if(minR-maxL< (mode==2 ? 0 : std::max(3.,width*.016))) return normal;
+    IDs result;
+    size_t l=0,r=0;
+    int paired=0;
+    double bottom=-425;
+    for(size_t s=0;s<=breaks.size();++s){
+        double cut=s<breaks.size()?f[breaks[s]].box.t:426;
+        if(cut<bottom-2) return normal;
+        IDs a,b;
+        auto take=[&](const IDs &src,size_t &pos,IDs &dst){
+            while(pos<src.size()&&f[src[pos]].box.t<cut){
+                Box q=f[src[pos]].box;
+                if(q.t<bottom-2||q.b>cut+2) return false;
+                dst.push_back(src[pos++]);
+            }
+            return true;
+        };
+        if(!take(left,l,a)||!take(right,r,b)) return normal;
+        for(int i:a) for(int j:b)
+            if(std::abs(f[i].box.center(1)-f[j].box.center(1))<=.27*minH) ++paired;
+        if(!ltr) a.swap(b);
+        result.insert(result.end(),a.begin(),a.end());
+        result.insert(result.end(),b.begin(),b.end());
+        if(s<breaks.size()){
+            result.push_back(breaks[s]);
+            bottom=f[breaks[s]].box.b;
+        }
+    }
+    auto small=std::min(left.size(),right.size()),large=std::max(left.size(),right.size());
+    if(small>=3 && minW>=.82*maxW && minH>=.74*maxH && paired>=3 &&
+       size_t(paired+1)>=large) kind=2;
+    else if(small>=2 && large>=3 && large<=small+1 && minW>=.73*maxW &&
+            minH>=.60*maxH && paired>=2) kind=3;
+    return mode==2||(mode==0&&kind>=2)?result:normal;
+}
+
+
+// A standalone text detection spanning the central gutter can be a title
+// without a frame. Only add it in a clear horizontal gap on a grid.
+inline void addHeadings(Frames &f,const Boxes &text) {
+    for(auto q:text){
+        if(q.l>100||q.r<200||q.length(0)<2*q.length(1)) continue;
+        if(std::any_of(f.begin(),f.end(),[&](const auto &a){
+            return a.box.t<q.b && a.box.b>q.t;
+        })) continue;
+        f.push_back({q,1.});
+    }
+}
+
 // Empty is the sole whole-page result. Never promote an ambiguous crop.
-inline Boxes windows(const Frames &raw,const Boxes &text,const Gray &im){
+inline Boxes windows(const Frames &raw,const Boxes &text,const Gray &im,
+                     int mode=0,bool ltr=false,int *evidence=nullptr){
     if(im.size()!=W*H||raw.size()<2) return {};
     Frames f=prepare(raw,text,im);
-    auto seq=relations(f,im);
+    int kind=0;
+    auto seq=ordered(f,im,mode,ltr,kind);
+    if(kind>=2 || mode==2){
+        auto old=f.size();
+        addHeadings(f,text);
+        if(f.size()!=old) seq=ordered(f,im,mode,ltr,kind);
+    }
+    if(evidence) *evidence=kind;
     int n=int(seq.size());
     if(n<2) return {};
     Boxes b,e,views;

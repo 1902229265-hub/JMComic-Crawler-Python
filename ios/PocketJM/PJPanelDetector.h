@@ -4,6 +4,13 @@
 NS_ASSUME_NONNULL_BEGIN
 // Per-request cancellation cannot accidentally terminate the following page.
 @interface PJPanelRequest : NSObject
+@property(nonatomic) int orderMode;
+@property(nonatomic) BOOL leftFirst;
+@property(nonatomic) int layoutKind;
+@property(nonatomic) double detectMS;
+@property(nonatomic) double layoutMS;
+@property(nonatomic) BOOL bodyPage;
+@property(nonatomic,copy,nullable) NSArray<NSValue *> *rowViews;
 - (void)cancel;
 @end
 

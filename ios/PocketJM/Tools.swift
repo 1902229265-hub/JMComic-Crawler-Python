@@ -31,6 +31,8 @@ struct ReadingTools: View {
     @AppStorage("experimentalPanelReader23") private var panels = false
     @AppStorage(PanelFocusPreference.dim) private var focusDim = true
     @AppStorage(PanelFocusPreference.strength) private var focusStrength = PanelFocusPreference.initialStrength
+    @AppStorage("reader.panel.order") private var panelOrder = 0
+    @AppStorage("reader.panel.leftFirst") private var panelLeft = false
     @Binding var scale:Int
     @Binding var paint:Bool
     @Binding var night:Bool
@@ -187,7 +189,18 @@ struct ReadingTools: View {
                         .accessibilityIdentifier("reader.panels.enabled")
                     if panels {
                         focusSettings
-                        Text("从右向左阅读。点右侧下一格，左侧上一格，中间显示或隐藏控制栏。双击切换整页。识别慢或不确定时保留整页。")
+                        DisclosureGroup("高级") {
+                            Picker("分镜顺序", selection: $panelOrder) {
+                                Text("自动").tag(0)
+                                Text("按行").tag(1)
+                                Text("按列").tag(2)
+                            }
+                            Picker("起读方向", selection: $panelLeft) {
+                                Text("右起").tag(false)
+                                Text("左起").tag(true)
+                            }
+                        }
+                        Text("自动识别双列四格。点右侧下一格，左侧上一格，中间显示或隐藏控制栏。双击切换整页。识别慢或不确定时保留整页。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 } footer: {
@@ -254,7 +267,7 @@ struct ReadingTools: View {
                 Section("本次阅读诊断") {
                     Button("生成队列日志") { Task { diagnostics=await queue.log() } }
                     if !diagnostics.isEmpty { ShareLink(item:diagnostics) { Label("分享日志",systemImage:"square.and.arrow.up") } }
-                    Text("记录页码、温控、缓存及推理时间。退出阅读器后清除。").font(.caption)
+                    Text("记录页码、温控、缓存、推理及分镜检测与版式判断耗时。退出阅读器后清除。").font(.caption)
                 }
                 Section("翻译") {
                     Text("点阅读页右上角「更多」中的「翻译当前页」（iOS 18 起）。通过系统文字识别和翻译生成简中对照，可能需要下载系统语言包。").font(.footnote)
