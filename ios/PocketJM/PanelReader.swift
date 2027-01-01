@@ -81,28 +81,6 @@ private final class PanelSession: ObservableObject {
     }
 }
 
-// Use the same relative window on the source and on a later enhanced image.
-// Clip the view, without making or persisting a second cropped bitmap.
-struct PanelArtwork: View {
-    let image: UIImage
-    let window: CGRect
-    var body: some View {
-        GeometryReader { geometry in
-            let size = image.size
-            let fit = min(geometry.size.width / max(1, size.width * window.width),
-                          geometry.size.height / max(1, size.height * window.height))
-            let w = size.width * fit
-            let h = size.height * fit
-            Image(uiImage: image).resizable()
-                .frame(width: w, height: h)
-                .offset(x: -window.minX * w, y: -window.minY * h)
-                .frame(width: w * window.width, height: h * window.height, alignment: .topLeading)
-                .clipped()
-                .frame(width: geometry.size.width, height: geometry.size.height)
-        }
-    }
-}
-
 private struct PanelCursor {
     var page = -1
     var position: Int? = 0

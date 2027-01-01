@@ -160,7 +160,7 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/PocketJM.app Payload/
           test -f Payload/PocketJM.app/Embedded/jmcomic/api.py
           cmp Engine/pocket.py Payload/PocketJM.app/Embedded/pocket.py
-          test "$(plutil -extract CFBundleVersion raw Payload/PocketJM.app/Info.plist)" = 23
+          test "$(plutil -extract CFBundleVersion raw Payload/PocketJM.app/Info.plist)" = 24
           test "$(plutil -extract CFBundleIdentifier raw Payload/PocketJM.app/Info.plist)" = app.pocketjm.reader
           test -f Payload/PocketJM.app/Frameworks/Python.framework/Python
           test -d Payload/PocketJM.app/python/lib/python3.13
@@ -174,29 +174,29 @@ jobs:
           plutil -lint Payload/PocketJM.app/Info.plist
           lipo Payload/PocketJM.app/PocketJM -verify_arch arm64
           test "$(plutil -extract CFBundleShortVersionString raw Payload/PocketJM.app/Info.plist)" = 1.11.0
-          ditto -c -k --keepParent Payload PocketJM-1.11.0-b23-分镜测试版-unsigned.ipa
-          unzip -tq PocketJM-1.11.0-b23-分镜测试版-unsigned.ipa
-          shasum -a 256 PocketJM-1.11.0-b23-分镜测试版-unsigned.ipa
+          ditto -c -k --keepParent Payload PocketJM-1.11.0-b24-聚焦测试版-unsigned.ipa
+          unzip -tq PocketJM-1.11.0-b24-聚焦测试版-unsigned.ipa
+          shasum -a 256 PocketJM-1.11.0-b24-聚焦测试版-unsigned.ipa
           python3 - <<'PYTHON'
           import pathlib, zipfile
-          path = pathlib.Path("PocketJM-1.11.0-b23-分镜测试版-unsigned.ipa")
+          path = pathlib.Path("PocketJM-1.11.0-b24-聚焦测试版-unsigned.ipa")
           with zipfile.ZipFile(path) as ipa:
               unpacked = sum(i.file_size for i in ipa.infolist() if i.filename.startswith("Payload/PocketJM.app/"))
-              print("b23 bytes", path.stat().st_size, "uncompressed app bytes", unpacked)
+              print("b24 bytes", path.stat().st_size, "uncompressed app bytes", unpacked)
           PYTHON
-      - name: Upload Pocket JM 1.11.0 (23) 分镜测试版
+      - name: Upload Pocket JM 1.11.0 (24) 聚焦测试版
         id: package
         uses: actions/upload-artifact@v4
         with:
-          name: PocketJM-1.11.0-b23-分镜测试版
-          path: ios/PocketJM-1.11.0-b23-分镜测试版-unsigned.ipa
+          name: PocketJM-1.11.0-b24-聚焦测试版
+          path: ios/PocketJM-1.11.0-b24-聚焦测试版-unsigned.ipa
           if-no-files-found: error
           retention-days: 14
       - name: Link the experimental panel IPA
         env:
           IPA_URL: ${{ steps.package.outputs.artifact-url }}
         run: |
-          echo "### [Pocket JM 1.11.0 (23) 分镜测试版 · 未签名 IPA]($IPA_URL)" >> "$GITHUB_STEP_SUMMARY"
+          echo "### [Pocket JM 1.11.0 (24) 聚焦测试版 · 未签名 IPA]($IPA_URL)" >> "$GITHUB_STEP_SUMMARY"
           echo '仅打包及校验文件。分镜实验默认关闭，未运行测试套件，待真机验证。' >> "$GITHUB_STEP_SUMMARY"
 
   tests:
@@ -399,7 +399,7 @@ jobs:
             printf '| %s | %s |\n' "$1" "$result"
           }
           {
-            echo '### Pocket JM 1.11.0 (23) 分镜测试版'
+            echo '### Pocket JM 1.11.0 (24) 聚焦测试版'
             echo '| 检查项目 | 结果 |'
             echo '| --- | --- |'
             report 'CBZ、ZIP、PDF 选择、入库及重启' '${{ steps.picker_gate.outcome }}'

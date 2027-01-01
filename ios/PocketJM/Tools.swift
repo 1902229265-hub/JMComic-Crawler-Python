@@ -29,6 +29,8 @@ struct ReadingTools: View {
     @AppStorage("colorML170") private var coreML=false
     @State private var diagnostics=""
     @AppStorage("experimentalPanelReader23") private var panels = false
+    @AppStorage(PanelFocusPreference.dim) private var focusDim = true
+    @AppStorage(PanelFocusPreference.strength) private var focusStrength = PanelFocusPreference.initialStrength
     @Binding var scale:Int
     @Binding var paint:Bool
     @Binding var night:Bool
@@ -155,6 +157,27 @@ struct ReadingTools: View {
         }.padding(16).background(.thinMaterial,in:RoundedRectangle(cornerRadius:24))
             .overlay(RoundedRectangle(cornerRadius:24).stroke(.white.opacity(0.42)))
     }
+    private var focusSettings: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Toggle("聚焦压暗", isOn: $focusDim)
+                .accessibilityIdentifier("reader.panels.dim")
+            VStack(spacing: 4) {
+                HStack {
+                    Text("压暗强度")
+                    Spacer()
+                    Text(focusStrength, format: .percent.precision(.fractionLength(0)))
+                        .monospacedDigit().foregroundStyle(.secondary)
+                }.font(.subheadline)
+                Slider(value: $focusStrength, in: 0...1, step: 0.05)
+                    .accessibilityLabel("压暗强度")
+                    .accessibilityValue(Text(focusStrength, format: .percent.precision(.fractionLength(0))))
+                    .accessibilityIdentifier("reader.panels.strength")
+            }
+            .disabled(!focusDim)
+            .opacity(focusDim ? 1 : 0.45)
+        }
+    }
+
     var body:some View {
         NavigationStack {
             Form {
@@ -163,6 +186,7 @@ struct ReadingTools: View {
                     Toggle("分镜阅读（实验）", isOn: $panels)
                         .accessibilityIdentifier("reader.panels.enabled")
                     if panels {
+                        focusSettings
                         Text("从右向左阅读。点右侧下一格，左侧上一格，中间显示或隐藏控制栏。双击切换整页。识别慢或不确定时保留整页。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }

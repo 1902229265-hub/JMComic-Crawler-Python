@@ -54,7 +54,7 @@ targets:
         INFOPLIST_FILE: PocketJM-Info.plist
         INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
         CLANG_CXX_LANGUAGE_STANDARD: "c++17"
-        CURRENT_PROJECT_VERSION: 23
+        CURRENT_PROJECT_VERSION: 24
         MARKETING_VERSION: 1.11.0
     scheme:
       gatherCoverageData: false
