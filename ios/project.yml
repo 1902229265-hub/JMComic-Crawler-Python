@@ -35,6 +35,8 @@ targets:
           install_python Python.xcframework Embedded
           cp "$PROJECT_DIR/PocketLite.onnx" "$CODESIGNING_FOLDER_PATH/PocketLite.onnx"
           cp "$PROJECT_DIR"/Models150/* "$CODESIGNING_FOLDER_PATH/"
+          mkdir -p "$CODESIGNING_FOLDER_PATH/PanelNotices"
+          cp "$PROJECT_DIR"/PanelNotices/{LICENSE,NOTICE} "$CODESIGNING_FOLDER_PATH/PanelNotices/"
 
     settings:
       base:
@@ -51,7 +53,8 @@ targets:
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_FILE: PocketJM-Info.plist
         INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
-        CURRENT_PROJECT_VERSION: 22
+        CLANG_CXX_LANGUAGE_STANDARD: "c++17"
+        CURRENT_PROJECT_VERSION: 23
         MARKETING_VERSION: 1.11.0
     scheme:
       gatherCoverageData: false

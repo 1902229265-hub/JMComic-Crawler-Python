@@ -21,3 +21,5 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable NSArray<NSData *> *)predict:(NSArray<NSData *> *)buffers width:(NSInteger)w height:(NSInteger)h error:(NSError **)error;
 @end
 NS_ASSUME_NONNULL_END
+
+#import "PJPanelDetector.h"

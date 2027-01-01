@@ -28,6 +28,7 @@ struct ReadingTools: View {
     let pageNumber:Int
     @AppStorage("colorML170") private var coreML=false
     @State private var diagnostics=""
+    @AppStorage("experimentalPanelReader23") private var panels = false
     @Binding var scale:Int
     @Binding var paint:Bool
     @Binding var night:Bool
@@ -158,6 +159,16 @@ struct ReadingTools: View {
         NavigationStack {
             Form {
                 Section { panel.listRowInsets(EdgeInsets()).listRowBackground(Color.clear) }
+                Section {
+                    Toggle("分镜阅读（实验）", isOn: $panels)
+                        .accessibilityIdentifier("reader.panels.enabled")
+                    if panels {
+                        Text("从右向左阅读。点右侧下一格，左侧上一格，中间显示或隐藏控制栏。双击切换整页。识别慢或不确定时保留整页。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                } footer: {
+                    Text("RF-DETR · forkger · Apache 2.0")
+                }
                 Section {
                     if installed.contains(.scale) && installed.contains(.paint) {
                         Label("全部模型已就绪 · 可离线使用",systemImage:"checkmark.circle.fill").foregroundStyle(.teal)

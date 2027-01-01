@@ -76,12 +76,23 @@ struct PageView: View {
     @State private var comparing = false
     var onDecoded: ((Int) -> Void)? = nil
     var leave: (() -> Void)? = nil
+    var panelWindow: CGRect? = nil
     @State private var failed = false
     @State private var retry = 0
 
 
     private var key:String { PageJob(id:book.id,index:index,scale:scale,paint:paint,fast:fast,coreML:paint && coreML,noSAM:paint && !fast && noSAM).key }
     @State private var image: UIImage?
+
+    @ViewBuilder private func artwork(_ source: UIImage) -> some View {
+        let displayed = comparing ? source : (rendered ?? source)
+        if let panelWindow {
+            PanelArtwork(image: displayed, window: panelWindow)
+        } else {
+            Image(uiImage: displayed).resizable()
+                .aspectRatio(source.size.width/source.size.height,contentMode:.fit)
+        }
+    }
 
     private func problem(missing: Bool) -> some View {
         VStack(spacing: 12) {
@@ -113,8 +124,7 @@ struct PageView: View {
             } else if cover, let image {
                 Image(uiImage: image).resizable().scaledToFill()
             } else if let image {
-                Image(uiImage:comparing ? image : (rendered ?? image)).resizable()
-                    .aspectRatio(image.size.width/image.size.height,contentMode:.fit)
+                artwork(image)
                     .onLongPressGesture(minimumDuration:0.25,maximumDistance:12,perform:{},onPressingChanged:{ down in
                         if rendered != nil { comparing = down }
                     })
@@ -169,6 +179,7 @@ struct PageView: View {
             }.value
             if !Task.isCancelled {
                 image = timed.0
+                if panelWindow != nil, let item = info.output, item.0 == key { rendered = item.1 }
                 failed = timed.0 == nil
                 onDecoded?(index)
             }
@@ -198,6 +209,8 @@ struct Reader: View {
     @State private var translating = false
     @AppStorage("readerScale") private var scale = 1
     @AppStorage("readerColor") private var paint = false
+    @AppStorage("experimentalPanelReader23") private var panels = false
+    @State private var resumeScroll = false
     @State private var clean = true
     @State private var directory = false
     @State private var openingIndex: Int?
@@ -255,7 +268,40 @@ struct Reader: View {
         guard book.count > 0 else { return }
         let target = min(max(0, index), book.count - 1)
         if target != current { info.markTurn(target) }
-        proxy.scrollTo(target, anchor: .top)
+        if panels {
+            current = target
+            UserDefaults.standard.set(target, forKey: book.key)
+        } else {
+            proxy.scrollTo(target, anchor: .top)
+        }
+    }
+
+    private func didDecode(_ index: Int) {
+        if openingIndex == index {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                openingIndex = nil
+            }
+        }
+    }
+
+    @ViewBuilder private func surface(_ proxy: ScrollViewProxy) -> some View {
+        if panels {
+            PanelPages(book: book, page: current, scale: scale, paint: paint, fast: fast,
+                       coreML: coreML, noSAM: noSAM,
+                       active: phase == .active && !tools && !translating && !directory,
+                       info: info, decoded: didDecode, leave: closeReader,
+                       go: { go($0, in: proxy) }, toggleBars: {
+                           withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { clean.toggle() }
+                       })
+                .brightness(night ? -0.16 : 0)
+                .onAppear {
+                    if !restored, initialPage != nil { UserDefaults.standard.set(current, forKey: book.key) }
+                    restored = true
+                    resumeScroll = true
+                }
+        } else {
+            pages(proxy)
+        }
     }
 
     private func pages(_ proxy: ScrollViewProxy) -> some View {
@@ -265,13 +311,7 @@ struct Reader: View {
                     PageView(book: book, index: i, scale: scale, paint: paint,
                              active: current == i && !tools && !translating,
                              fast: fast, coreML: coreML, noSAM: noSAM, info: info,
-                             onDecoded: { index in
-                                 if openingIndex == index {
-                                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                                         openingIndex = nil
-                                     }
-                                 }
-                             }, leave: closeReader)
+                             onDecoded: didDecode, leave: closeReader)
                         .background(GeometryReader { g in
                             Color.clear.preference(key: Offsets.self, value: [i: g.frame(in: .named("pages")).minY])
                         }).id(i)
@@ -286,18 +326,20 @@ struct Reader: View {
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { clean.toggle() }
         }
         .onPreferenceChange(Offsets.self) { offsets in
-            guard restored, openingIndex == nil,
+            guard !panels, !resumeScroll, restored, openingIndex == nil,
                   let i = offsets.filter({ $0.value < 115 }).keys.max(), current != i else { return }
             info.markTurn(i)
             current = i
             UserDefaults.standard.set(i, forKey: book.key)
         }
         .onAppear {
-            guard !restored else { return }
+            guard !restored || resumeScroll else { return }
             let n = current
             if initialPage != nil { UserDefaults.standard.set(n, forKey: book.key) }
             DispatchQueue.main.async {
+                guard !panels else { return }
                 proxy.scrollTo(n, anchor: .top)
+                resumeScroll = false
                 restored = true
             }
         }
@@ -329,7 +371,7 @@ struct Reader: View {
     var body: some View {
         ScrollViewReader { proxy in
             ZStack {
-                pages(proxy).ignoresSafeArea(.container, edges: .vertical)
+                surface(proxy).ignoresSafeArea(.container, edges: .vertical)
                     .accessibilityHidden(openingIndex != nil)
                 if openingIndex != nil {
                     ReaderOpening(back: closeReader).transition(.opacity)
