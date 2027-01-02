@@ -15,6 +15,16 @@ private func expect(_ error: DiscoveryError, _ work: () async throws -> Void) as
   } catch let problem as DiscoveryError { try check(error == problem) }
 }
 
+// Synchronize against observed lifecycle events, independent of runner speed.
+// The deadline only bounds a broken test. It never substitutes for a condition.
+private func until(_ ready: @Sendable () -> Bool, line: Int = #line) async throws {
+  let deadline = DiscoveryStats.now + 20
+  while !ready() {
+    try check(DiscoveryStats.now < deadline, line)
+    try await Task.sleep(nanoseconds: 2_000_000)
+  }
+}
+
 private actor Script {
   var code = [Int]()
   var calls = 0
@@ -108,7 +118,17 @@ private func boundedBench(_ jm: JMWeb) async throws {
 
 private func exerciseSearch(_ jm: JMWeb, _ tmp: URL, raw: Data) async throws {
   let script = Script(raw)
-  let service = DiscoveryService(source: jm, parent: tmp, fetch: { _, _ in try await script.get() })
+  let control = DiscoveryStats()
+  let service = DiscoveryService(
+    source: jm, parent: tmp,
+    fetch: { url, _ in
+      if url.path == "/albums", url.query?.contains("o=mr") == true {
+        control.add("started")
+        try await until { Task.isCancelled }
+        try Task.checkCancellation()
+      }
+      return try await script.get()
+    })
   var t: Task<DiscoveryPage, Error>?
   for n in 1...18 {
     t?.cancel()
@@ -116,14 +136,14 @@ private func exerciseSearch(_ jm: JMWeb, _ tmp: URL, raw: Data) async throws {
       try await DiscoveryService.debounceSearch()
       return try await service.refresh(.search("sample\(n)", tag: false))
     }
-    try await Task.sleep(nanoseconds: 8_000_000)
+    await Task.yield()
   }
   let last = try await t?.value
   try check(last?.items.count == 2)
   try check(await script.calls == 1)
   try check(await service.cached(.search("sample18", tag: false)) == nil)
   let task = Task { try await service.refresh(.latest) }
-  try await Task.sleep(nanoseconds: 20_000_000)
+  try await until { control.count("started") == 1 }
   task.cancel()
   do {
     _ = try await task.value
@@ -220,8 +240,52 @@ private func exerciseSearch(_ jm: JMWeb, _ tmp: URL, raw: Data) async throws {
   }
 #endif
 
+private func exerciseShiftingPages(_ jm: JMWeb, _ dir: URL) async throws {
+  let source = DiscoveryService(source: jm, parent: dir.appendingPathComponent("shift")) { url, _ in
+    guard
+      let raw = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+        .queryItems?.first(where: { $0.name == "page" })?.value, let page = Int(raw),
+      (1...3).contains(page)
+    else { throw DiscoveryError.invalidRequest }
+    var body = ""
+    for id in ((page - 1) * 80 + 1)...(page * 80) {
+      body += "<div class='list-col'><a href='/album/\(id)'><img title='Card \(id)'></a></div>"
+    }
+    return (Data((body + "<div class='search-pagination-total'>共 240 部</div>").utf8), 200, nil)
+  }
+  var cursor = DiscoveryCursor()
+  let first = try await source.refresh(.latest)
+  try cursor.apply(first, number: 1)
+  try check(await source.initialSnapshot(.latest, page: 1)?.items == first.items)
+  // Seed a duplicate old page 2. A stale preview used to throw before the online request.
+  let stale = DiscoveryPage(items: first.items, total: 240, next: 3)
+  let key = jm.namespace + "|" + String(describing: DiscoveryFeed.latest) + "|2"
+  await source.store.save(
+    try JSONEncoder().encode(stale), key: key, cover: false,
+    epoch: await source.store.epoch())
+  try check(await source.cached(.latest, page: 2)?.items == first.items)
+  try await expect(.repeated) { try cursor.apply(stale, number: 2) }
+  try check(cursor.value.next == 2)
+  for n in 2...3 {
+    try check(await source.initialSnapshot(.latest, page: n) == nil)
+    let next = try await source.refresh(.latest, page: n)
+    try cursor.apply(next, number: n)
+  }
+  try check(cursor.value.items.map(\.id) == (1...240).map { String($0) })
+  try check(cursor.value.next == nil && source.stats.count("page.requests") == 3)
+  try check(source.stats.count("cover.requests") == 0)
+  print("PASS stale second page did not block online refresh, 240 ordered entries, 3 calls")
+}
+
 @main struct DiscoveryChecks {
-  static func main() async throws {
+  static func main() async {
+    setbuf(stdout, nil)
+    do { try await run() } catch {
+      print("DiscoveryChecks failed", error)
+      exit(1)
+    }
+  }
+  static func run() async throws {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tmp) }
@@ -369,6 +433,7 @@ private func exerciseSearch(_ jm: JMWeb, _ tmp: URL, raw: Data) async throws {
     print(
       "PASS JM web contract fixtures: endpoints, age, permissions, parse, pagination, bad responses"
     )
+    try await exerciseShiftingPages(jm, tmp)
     try await boundedBench(jm)
     try await exerciseSearch(jm, tmp, raw: raw)
     #if canImport(ImageIO)
@@ -397,30 +462,40 @@ private func exerciseSearch(_ jm: JMWeb, _ tmp: URL, raw: Data) async throws {
     let pool = DiscoveryPool<Int>(2, stats: stats)
     let keep = Task {
       try await pool.value("shared", rank: 2) {
-        try await Task.sleep(nanoseconds: 120_000_000)
+        stats.add("started")
+        try await until { stats.count("cancel") == 1 }
         return 7
       }
     }
-    try await Task.sleep(nanoseconds: 20_000_000)
+    try await until { stats.count("started") == 1 }
     let cancel = Task { try await pool.value("shared", rank: 3) { return 8 } }
-    try await Task.sleep(nanoseconds: 20_000_000)
+    try await until { stats.count("merged") == 1 }
     cancel.cancel()
     do {
       _ = try await cancel.value
       try check(false)
     } catch is CancellationError {}
     try check(try await keep.value == 7)
+    try check(stats.count("merged") == 1 && stats.count("cancel") == 1)
+    print("PASS shared: started -> merged -> cancelled one waiter -> survivor received 7")
     let fast = (0..<200).map { i in
       Task {
         try await pool.value("row\(i)", rank: 1) {
-          try await Task.sleep(nanoseconds: 25_000_000)
+          stats.add("rowsActive")
+          try await until { Task.isCancelled }
+          try Task.checkCancellation()
           return i
         }
       }
     }
-    try await Task.sleep(nanoseconds: 10_000_000)
+    try await until { stats.count("rowsActive") == 2 }
     for t in fast { t.cancel() }
-    for t in fast { _ = try? await t.value }
+    for t in fast {
+      do {
+        _ = try await t.value
+        try check(false)
+      } catch is CancellationError {}
+    }
     try check(try await pool.value("row0", rank: 4) { 42 } == 42)
     let store = DiscoveryStore(stats: stats, parent: tmp, budget: 16384)
     let epoch = await store.epoch()

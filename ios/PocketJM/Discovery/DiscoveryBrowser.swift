@@ -200,15 +200,11 @@
       defer { if ticket == token { loading = false } }
       do {
         if feed.isSearch { try await DiscoveryService.debounceSearch() }
-        if let cached = await service.cached(feed, page: page) {
+        if let cached = await service.initialSnapshot(feed, page: page) {
           try Task.checkCancellation()
           guard ticket == token else { return }
-          var preview = cursor
-          try preview.apply(cached, number: page)
-          if page == 1 {
-            cursor = preview
-            if !cached.items.isEmpty { context.mark("first.cached") }
-          }
+          try cursor.apply(cached, number: 1)
+          if !cached.items.isEmpty { context.mark("first.cached") }
         }
         if compact && feed != .latest { try await Task.sleep(nanoseconds: 550_000_000) }
         try Task.checkCancellation()

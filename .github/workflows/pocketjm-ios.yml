@@ -200,6 +200,24 @@ jobs:
           echo "### [Pocket JM 1.11.0 (26) 发现测试版 · 未签名 IPA]($IPA_URL)" >> "$GITHUB_STEP_SUMMARY"
           echo '本步骤仅校验包。另见 tests 独立作业。待授权 JM 目录和真机验证。' >> "$GITHUB_STEP_SUMMARY"
 
+  discovery:
+    # Keep Foundation/ImageIO measurements independent of simulator startup and the iOS compiler.
+    if: >-
+      (github.event_name == 'push' &&
+       (github.ref == 'refs/heads/pocketjm-ios-discovery-b25' ||
+        startsWith(github.ref, 'refs/heads/pjcheck/discovery/') ||
+        startsWith(github.ref, 'refs/heads/pjcheck/all/'))) ||
+      (github.event_name == 'workflow_dispatch' && (inputs.suite == 'discovery' || inputs.suite == 'all'))
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - *checkout_ios
+      - name: Native Discovery contracts, ImageIO and independent public API
+        working-directory: ios
+        run: |
+          swift --version
+          bash tests/run_discovery.sh --public-control
+
   tests:
     if: github.ref == 'refs/heads/pocketjm-ios-discovery-b25' || github.event_name == 'workflow_dispatch' || (github.event.created == true && startsWith(github.ref, 'refs/heads/pjcheck/'))
     needs: models
@@ -244,10 +262,6 @@ jobs:
           ID=$(xcrun simctl list devices available -j | python3 -c 'import sys,json;print(next(d["udid"] for k,v in sorted(json.load(sys.stdin)["devices"].items(),reverse=True) if "iOS" in k for d in v if d["name"].startswith("iPhone")))')
           echo "SIM_ID=$ID" >> "$GITHUB_ENV"
           xcrun simctl boot "$ID" || xcrun simctl bootstatus "$ID" -b
-      - name: Native Discovery contracts, ImageIO and independent public API
-        id: discovery
-        if: ${{ !cancelled() && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'discovery') }}
-        run: bash tests/run_discovery.sh --public-control
       - name: Panel ordering regression
         id: paneltest
         if: ${{ !cancelled() && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'discovery') }}
@@ -419,7 +433,7 @@ jobs:
             echo '### Pocket JM 1.11.0 (26) 发现测试版'
             echo '| 检查项目 | 结果 |'
             echo '| --- | --- |'
-            report '发现服务、图片与独立公开对照' '${{ steps.discovery.outcome }}'
+            echo '| 发现服务、图片与独立公开对照 | 见独立 discovery 作业 |'
             report '分镜顺序' '${{ steps.paneltest.outcome }}'
             report '发现同时运行与十次交接' '${{ steps.simultaneous.outcome }}'
             report 'CBZ、ZIP、PDF 选择、入库及重启' '${{ steps.picker_gate.outcome }}'

@@ -201,6 +201,13 @@ final class DiscoveryService: Sendable {
     guard source.permits(url, cover: false) else { throw DiscoveryError.permission }
     return (url, source.namespace + "|" + String(describing: feed) + "|" + String(page))
   }
+  // Page N from an older ranking can be identical to today's page N-1.
+  // Do not let a stale preview veto the network fetch. On recoverable failure
+  // the caller can still try cached(_:page:) against its unchanged cursor.
+  func initialSnapshot(_ feed: DiscoveryFeed, page: Int) async -> DiscoveryPage? {
+    guard page == 1 else { return nil }
+    return await cached(feed)
+  }
   func cached(_ feed: DiscoveryFeed, page: Int = 1) async -> DiscoveryPage? {
     guard !feed.isSearch, let (_, k) = try? key(feed, page),
       let data = await store.get(k, cover: false)
