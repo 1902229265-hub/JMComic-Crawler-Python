@@ -92,6 +92,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
     private var automaticReconnectAttempted = false
     private var preparationCancelled = false
     @Published private(set) var planning = false
+    private(set) var discoveryPlanningCode:String?
     private var connectionGeneration = UUID()
     private var connectionTimeout: Task<Void,Never>?
     @Published private(set) var busy = false
@@ -733,6 +734,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
 
     private func continuePlanning(_ code:String,id:UUID,startedAt:Date) {
         busy = true
+        discoveryPlanningCode = code
         planning = true
         if let job { startingMode = job.hybridMode }
         preparationCancelled = false
@@ -746,6 +748,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
         Task {
             defer {
                 busy = false
+                discoveryPlanningCode = nil
                 planning = false
                 releaseIfIdle()
                 publishProgress(immediate:true)
@@ -1272,6 +1275,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
                     try existing.validate(data,at:index)
                 }
             }
+            DiscoveryLinkIndex.record(existing,code:job.code)
             return existing
         }
         var book = Book(id: job.id, title: job.title, count: 0)
@@ -1282,6 +1286,7 @@ final class BackgroundDownloads: NSObject, ObservableObject, @preconcurrency URL
             book.count += 1
         }
         try Shelf.commit(book)
+        DiscoveryLinkIndex.record(book,code:job.code)
         return book
     }
 

@@ -92,17 +92,6 @@ private final class OpenSearchParser: NSObject, XMLParserDelegate {
 private struct AuthorizedOPDS {
     let origin: URL
     let authorization: String?
-    private final class TransferGuard: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-        let limit: Int64
-        init(limit: Int64) { self.limit = limit }
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
-        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
-        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
-                        totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-            if totalBytesWritten > limit || totalBytesExpectedToWrite > limit { downloadTask.cancel() }
-        }
-    }
     static func validated(_ value: String) throws -> URL {
         guard value.count <= 4096, !value.contains(where: { $0.isNewline }), let url = URL(string:value.trimmingCharacters(in:.whitespacesAndNewlines)),
               url.scheme?.lowercased() == "https", url.host != nil,
@@ -125,7 +114,7 @@ private struct AuthorizedOPDS {
         config.timeoutIntervalForResource = 300
         var request = URLRequest(url:checked)
         if let authorization { request.setValue(authorization,forHTTPHeaderField:"Authorization") }
-        let guardDelegate = TransferGuard(limit:limit)
+        let guardDelegate = DiscoveryTransferGuard(limit:limit)
         let session = URLSession(configuration:config,delegate:guardDelegate,delegateQueue:nil)
         defer { session.finishTasksAndInvalidate() }
         let (temporary,response) = try await session.download(for:request)
@@ -216,6 +205,9 @@ private struct AuthorizedOPDS {
 }
 
 struct AuthorizedCatalogView: View {
+    let action:(DiscoveryAction)->Void
+    @Environment(\.scenePhase) private var phase
+    @State private var discovery=false
     @Environment(\.dismiss) private var dismiss
     @State private var address = ""
     @State private var user = ""
@@ -262,6 +254,13 @@ struct AuthorizedCatalogView: View {
                         .font(.headline).accessibilityIdentifier("catalog.scope")
                     Text("连接后可筛选当前目录。目录支持服务器搜索时，可搜索更多条目。")
                         .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section {
+                    NavigationLink(isActive:$discovery) {
+                        DiscoveryGate(select:action)
+                    } label: {
+                        Label("JM 发现 · 仅限获授权目录",systemImage:"safari")
+                    }.accessibilityIdentifier("discovery.entry").disabled(task != nil)
                 }
                 Section("授权目录或漫画文件") {
                     TextField("HTTPS OPDS / CBZ / ZIP 地址",text:$address).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -316,7 +315,10 @@ struct AuthorizedCatalogView: View {
             .onChange(of:user) { _ in root = nil; current = nil; feed = OPDSFeed() }
             .onChange(of:password) { _ in root = nil; current = nil; feed = OPDSFeed() }
             .onDisappear { task?.cancel() }
+            .onChange(of:phase) { if $0 == .background && discovery { dismiss() } }
         }
+        .privacySensitive()
+        .overlay { if discovery && phase != .active { Color.black.ignoresSafeArea() } }
     }
 }
 

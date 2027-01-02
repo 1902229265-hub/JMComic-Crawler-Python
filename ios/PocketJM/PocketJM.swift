@@ -69,6 +69,30 @@ struct Home: View {
     @ObservedObject private var background = BackgroundDownloads.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var catalog = false
+    @State private var discoveryAction:DiscoveryAction?
+    @State private var suggestion=""
+    private func catalogClosed() {
+        guard let action=discoveryAction else {return}
+        discoveryAction=nil
+        switch action {
+        case .read(let id): push(.read(id,nil))
+        case .progress: resumeCode="";suggestion="";online=true
+        case .repair(let id): resumeCode=id;suggestion="";online=true
+        case .download(let code):
+            guard let id=Routes.validNumber(code) else {return}
+            Task {
+                let known=await Task.detached(priority:.utility) { DiscoveryLinkIndex.map(Shelf.all())[id] }.value
+                if let known {
+                    if !books.contains(where:{$0.id==known.id}) {reloadBooks()}
+                    push(.read(known.id,nil))
+                } else {
+                    resumeCode=""
+                    suggestion=id
+                    online=true
+                }
+            }
+        }
+    }
     @State private var books:[Book] = []
     @State private var shelfRevision = 0
     @Namespace private var covers
@@ -383,8 +407,13 @@ struct Home: View {
             reloadBooks()
         }
         .onReceive(NotificationCenter.default.publisher(for: .pocketDownloadCommitted)) { _ in reloadBooks() }
-        .sheet(isPresented:$catalog) { AuthorizedCatalogView().overlay(alignment:.bottom) { incomingNotice } }
-        .sheet(isPresented:$online) { AddOnline(initial:resumeCode) { _ in
+        .sheet(isPresented:$catalog,onDismiss:catalogClosed) {
+            AuthorizedCatalogView { action in
+                guard discoveryAction == nil else {return}
+                discoveryAction=action;catalog=false
+            }.overlay(alignment:.bottom) { incomingNotice }
+        }
+        .sheet(isPresented:$online,onDismiss:{suggestion=""}) { AddOnline(initial:resumeCode,suggestion:suggestion) { _ in
             // A completed repair may replace the local book with a different UUID.
             if !resumeCode.isEmpty { path.removeAll() }
             reloadBooks()
@@ -406,6 +435,7 @@ struct Home: View {
                                 try? FileManager.default.removeItem(at:LocalEngine.folder(code))
                             }
                         }.value
+                        DiscoveryLinkIndex.remove(b.id)
                         UserDefaults.standard.removeObject(forKey:b.key)
                         path.removeAll()
                         books.removeAll { $0.id == b.id }

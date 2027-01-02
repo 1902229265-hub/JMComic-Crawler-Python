@@ -3,6 +3,9 @@ options:
   deploymentTarget:
     iOS: '16.0'
 packages:
+  SwiftSoup:
+    url: https://github.com/scinfu/SwiftSoup.git
+    exactVersion: 2.8.8
   ZIPFoundation:
     url: https://github.com/weichsel/ZIPFoundation.git
     exactVersion: 0.9.19
@@ -12,6 +15,7 @@ targets:
     platform: iOS
     sources: [PocketJM]
     dependencies:
+      - package: SwiftSoup
       - package: ZIPFoundation
       - framework: onnxruntime.xcframework
         embed: false
@@ -54,7 +58,7 @@ targets:
         INFOPLIST_FILE: PocketJM-Info.plist
         INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
         CLANG_CXX_LANGUAGE_STANDARD: "c++17"
-        CURRENT_PROJECT_VERSION: 25
+        CURRENT_PROJECT_VERSION: 26
         MARKETING_VERSION: 1.11.0
     scheme:
       gatherCoverageData: false

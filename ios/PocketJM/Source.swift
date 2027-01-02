@@ -56,7 +56,9 @@ enum LocalEngine {
                 }
             }
             try Shelf.commit(b)
+            DiscoveryLinkIndex.record(b,code:key)
             if let old {
+                DiscoveryLinkIndex.remove(old.id)
                 let page = UserDefaults.standard.integer(forKey:old.key)
                 UserDefaults.standard.set(min(page,b.count-1),forKey:b.key)
                 try? fm.removeItem(at:old.folder)
@@ -252,6 +254,7 @@ enum LocalEngine {
 
 struct AddOnline: View {
     let initial:String
+    var suggestion:String = ""
     @State private var code = ""
     @State private var showingDownloadLog = false
     @ObservedObject private var background = BackgroundDownloads.shared
@@ -400,7 +403,7 @@ struct AddOnline: View {
             }
             .sheet(isPresented: $showingDownloadLog) { DownloadDiagnosticsView() }
             .interactiveDismissDisabled(job != nil)
-            .onAppear { if code.isEmpty { code = initial }; editing = initial.isEmpty; DispatchQueue.global(qos:.userInitiated).async { PJWarm() } }
+            .onAppear { if code.isEmpty { code = initial.isEmpty ? suggestion:initial }; editing = initial.isEmpty && suggestion.isEmpty; DispatchQueue.global(qos:.userInitiated).async { PJWarm() } }
             .task {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds:400000000)

@@ -19,6 +19,34 @@ final class ReaderUITests: XCTestCase {
         XCTAssertTrue(app.buttons["detail.read"].exists)
     }
 
+    @MainActor func testDiscoveryOptInAndPrefillOnly() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--reader-ui-fixture", "--discovery-control"]
+        app.launch()
+        XCTAssertTrue(app.buttons["shelf.search"].waitForExistence(timeout: 15))
+        app.buttons["shelf.search"].tap()
+        let entry = app.descendants(matching: .any).matching(identifier: "discovery.entry").firstMatch
+        XCTAssertTrue(entry.waitForExistence(timeout: 8))
+        entry.tap()
+        let enter = app.buttons["discovery.enter"]
+        XCTAssertTrue(enter.waitForExistence(timeout: 8))
+        XCTAssertFalse(enter.isEnabled)
+        app.buttons["discovery.control"].tap()
+        let card = app.descendants(matching: .any).matching(identifier: "discovery.result").firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 8))
+        card.tap()
+        let download = app.buttons["discovery.download"]
+        XCTAssertTrue(download.waitForExistence(timeout: 8))
+        let ready = XCTNSPredicateExpectation(predicate:NSPredicate(format:"enabled == true"),object:download)
+        XCTAssertEqual(XCTWaiter.wait(for:[ready],timeout:8),.completed)
+        download.tap()
+        let code = app.textFields["输入作品编号"]
+        XCTAssertTrue(code.waitForExistence(timeout: 8))
+        XCTAssertEqual(code.value as? String,"99128")
+        XCTAssertTrue(app.switches["允许后台下载"].exists)
+        XCTAssertTrue(app.buttons["下载到书架"].exists)
+    }
+
     @MainActor func testScopedCatalogAndBookChoiceBeforeExport() {
         let app = launch()
         app.buttons["shelf.search"].tap()

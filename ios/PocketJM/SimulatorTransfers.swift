@@ -17,6 +17,12 @@ import UIKit
         }
         guard manager.job == nil else { throw Issue("Unexpected existing transfer") }
         PJWarm()
+        let concurrent = ProcessInfo.processInfo.arguments.contains("--with-discovery")
+        let discovery = concurrent ? try DiscoverySimulator.service() : nil
+        let browsing = discovery.map { service in
+            Task.detached(priority:.utility) { try await DiscoverySimulator.browse(service) }
+        }
+        defer { browsing?.cancel() }
         var front = [Double](), hybrid = [Double](), message = ""
         for enabled in [false,true,true,false,false,true] {
             let start = now
@@ -37,6 +43,14 @@ import UIKit
         let book = try await mixed(code:"99384",flip:true)
         try await verify(book,384)
         message += "\n10 logical round trips via production scene handlers, 384 ordered pages"
+        message += String(format:"\nlegacy median %.3f hybrid median %.3f",front.sorted()[1],hybrid.sorted()[1])
+        if let browsing, let discovery {
+            browsing.cancel()
+            try await browsing.value
+            guard discovery.stats.count("page.requests") > 0, discovery.stats.count("cover.requests") > 0
+            else {throw Issue("Concurrent discovery did not run")}
+            message += "\nDisposable catalog only\n" + discovery.stats.report()
+        }
         return message
     }
 
@@ -67,6 +81,7 @@ import UIKit
         }
         let fresh = Shelf.all().filter { !old.contains($0.id) }
         guard fresh.count == 1 else { throw Issue("Commit count \(fresh.count), \(manager.message)") }
+        guard DiscoveryLinkIndex.map(fresh)[code]?.id == fresh[0].id else {throw Issue("Discovery link missing")}
         return fresh[0]
     }
 
@@ -85,6 +100,7 @@ import UIKit
                 }
             }
             try FileManager.default.removeItem(at:book.folder)
+            DiscoveryLinkIndex.remove(book.id)
         }.value
     }
 }

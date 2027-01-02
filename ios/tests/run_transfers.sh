@@ -43,8 +43,13 @@ xcrun simctl install "$SIM_ID" "$tmp/PocketJM.app"
 folder=$(xcrun simctl get_app_container "$SIM_ID" "$app" data)
 result="$folder/Documents/transfer-test.txt"
 rm -f "$result"
+for attempt in {1..50}; do
+    test -f "$tmp/counts" && break
+    kill -0 "$server"
+    sleep 0.2
+done
 test -f "$tmp/counts"
-xcrun simctl launch --stdout="$tmp/out" --stderr="$tmp/err" "$SIM_ID" "$app" --loopback-transfers
+xcrun simctl launch --stdout="$tmp/out" --stderr="$tmp/err" "$SIM_ID" "$app" --loopback-transfers "$@"
 for i in {1..240}; do
     test -f "$result" && break
     sleep 1

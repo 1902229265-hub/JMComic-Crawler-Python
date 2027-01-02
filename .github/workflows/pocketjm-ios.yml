@@ -1,10 +1,10 @@
 name: Pocket JM iOS
 on:
-  # Development pushes only package. Until the default branch has this
+  # Discovery pushes package and verify independently. Until the default branch has this
   # workflow, manually create pjcheck/<suite>/<unique-id> at the exact SHA
   # to run one suite (or explicitly choose all) without repackaging.
   push:
-    branches: [pocketjm-ios-panels-b22, 'pjcheck/*/*']
+    branches: [pocketjm-ios-discovery-b25, 'pjcheck/*/*']
   workflow_dispatch:
     inputs:
       suite:
@@ -12,7 +12,7 @@ on:
         required: true
         type: choice
         default: picker_gate
-        options: [picker_gate, picker_suite, reader_ui, transports, offline, chapters, download_io, manifest, routes, window, documents, source, integration, all]
+        options: [discovery, picker_gate, picker_suite, reader_ui, transports, offline, chapters, download_io, manifest, routes, window, documents, source, integration, all]
 permissions:
   contents: read
 jobs:
@@ -47,7 +47,7 @@ jobs:
           path: weights/
           retention-days: 1
   ipa:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/pocketjm-ios-panels-b22'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/pocketjm-ios-discovery-b25'
     needs: models
     runs-on: macos-26-intel
     timeout-minutes: 75
@@ -160,11 +160,12 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/PocketJM.app Payload/
           test -f Payload/PocketJM.app/Embedded/jmcomic/api.py
           cmp Engine/pocket.py Payload/PocketJM.app/Embedded/pocket.py
-          test "$(plutil -extract CFBundleVersion raw Payload/PocketJM.app/Info.plist)" = 25
+          test "$(plutil -extract CFBundleVersion raw Payload/PocketJM.app/Info.plist)" = 26
           test "$(plutil -extract CFBundleIdentifier raw Payload/PocketJM.app/Info.plist)" = app.pocketjm.reader
           test -f Payload/PocketJM.app/Frameworks/Python.framework/Python
           test -d Payload/PocketJM.app/python/lib/python3.13
           test -f Payload/PocketJM.app/PocketLite.onnx
+          cmp PocketJM/Discovery/SwiftSoup-License.txt Payload/PocketJM.app/SwiftSoup-License.txt
           for asset in art.onnx paint.onnx sam.onnx scale.onnx; do
             test -s "Payload/PocketJM.app/$asset"
           done
@@ -174,33 +175,33 @@ jobs:
           plutil -lint Payload/PocketJM.app/Info.plist
           lipo Payload/PocketJM.app/PocketJM -verify_arch arm64
           test "$(plutil -extract CFBundleShortVersionString raw Payload/PocketJM.app/Info.plist)" = 1.11.0
-          ditto -c -k --keepParent Payload PocketJM-1.11.0-b25-分镜排序测试版-unsigned.ipa
-          unzip -tq PocketJM-1.11.0-b25-分镜排序测试版-unsigned.ipa
-          shasum -a 256 PocketJM-1.11.0-b25-分镜排序测试版-unsigned.ipa
+          ditto -c -k --keepParent Payload PocketJM-1.11.0-b26-发现测试版-unsigned.ipa
+          unzip -tq PocketJM-1.11.0-b26-发现测试版-unsigned.ipa
+          shasum -a 256 PocketJM-1.11.0-b26-发现测试版-unsigned.ipa
           python3 - <<'PYTHON'
           import pathlib, zipfile
-          path = pathlib.Path("PocketJM-1.11.0-b25-分镜排序测试版-unsigned.ipa")
+          path = pathlib.Path("PocketJM-1.11.0-b26-发现测试版-unsigned.ipa")
           with zipfile.ZipFile(path) as ipa:
               unpacked = sum(i.file_size for i in ipa.infolist() if i.filename.startswith("Payload/PocketJM.app/"))
-              print("b25 bytes", path.stat().st_size, "uncompressed app bytes", unpacked)
+              print("b26 bytes", path.stat().st_size, "uncompressed app bytes", unpacked)
           PYTHON
-      - name: Upload Pocket JM 1.11.0 (25) 分镜排序测试版
+      - name: Upload Pocket JM 1.11.0 (26) 发现测试版
         id: package
         uses: actions/upload-artifact@v4
         with:
-          name: PocketJM-1.11.0-b25-分镜排序测试版
-          path: ios/PocketJM-1.11.0-b25-分镜排序测试版-unsigned.ipa
+          name: PocketJM-1.11.0-b26-发现测试版
+          path: ios/PocketJM-1.11.0-b26-发现测试版-unsigned.ipa
           if-no-files-found: error
           retention-days: 14
-      - name: Link the experimental panel IPA
+      - name: Link the gated discovery IPA
         env:
           IPA_URL: ${{ steps.package.outputs.artifact-url }}
         run: |
-          echo "### [Pocket JM 1.11.0 (25) 分镜排序测试版 · 未签名 IPA]($IPA_URL)" >> "$GITHUB_STEP_SUMMARY"
-          echo '仅打包及校验文件。分镜实验默认关闭，未运行测试套件，待真机验证。' >> "$GITHUB_STEP_SUMMARY"
+          echo "### [Pocket JM 1.11.0 (26) 发现测试版 · 未签名 IPA]($IPA_URL)" >> "$GITHUB_STEP_SUMMARY"
+          echo '本步骤仅校验包。另见 tests 独立作业。待授权 JM 目录和真机验证。' >> "$GITHUB_STEP_SUMMARY"
 
   tests:
-    if: github.event_name == 'workflow_dispatch' || (github.event.created == true && startsWith(github.ref, 'refs/heads/pjcheck/'))
+    if: github.ref == 'refs/heads/pocketjm-ios-discovery-b25' || github.event_name == 'workflow_dispatch' || (github.event.created == true && startsWith(github.ref, 'refs/heads/pjcheck/'))
     needs: models
     permissions:
       actions: read
@@ -218,12 +219,14 @@ jobs:
           REQUEST: ${{ inputs.suite }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" == pocketjm-ios-discovery-b25 ]]; then
+            REQUEST=discovery
+          elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
             ref=${GITHUB_REF_NAME#pjcheck/}
             REQUEST=${ref%%/*}
           fi
           case "$REQUEST" in
-            picker_gate|picker_suite|reader_ui|transports|offline|chapters|download_io|manifest|routes|window|documents|source|integration|all) ;;
+            discovery|picker_gate|picker_suite|reader_ui|transports|offline|chapters|download_io|manifest|routes|window|documents|source|integration|all) ;;
             *) echo "::error::Unknown test target"; exit 2 ;;
           esac
           echo "suite=$REQUEST" >> "$GITHUB_OUTPUT"
@@ -234,13 +237,23 @@ jobs:
       - *generate_project
       - name: Boot local test simulator
         id: simulator
-        if: ${{ (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'transports' || steps.selection.outputs.suite == 'picker_gate' || steps.selection.outputs.suite == 'picker_suite' || steps.selection.outputs.suite == 'reader_ui' || steps.selection.outputs.suite == 'integration') }}
+        if: ${{ (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'discovery' || steps.selection.outputs.suite == 'transports' || steps.selection.outputs.suite == 'picker_gate' || steps.selection.outputs.suite == 'picker_suite' || steps.selection.outputs.suite == 'reader_ui' || steps.selection.outputs.suite == 'integration') }}
         run: |
           set -eo pipefail
           xcrun simctl list devices available
           ID=$(xcrun simctl list devices available -j | python3 -c 'import sys,json;print(next(d["udid"] for k,v in sorted(json.load(sys.stdin)["devices"].items(),reverse=True) if "iOS" in k for d in v if d["name"].startswith("iPhone")))')
           echo "SIM_ID=$ID" >> "$GITHUB_ENV"
           xcrun simctl boot "$ID" || xcrun simctl bootstatus "$ID" -b
+      - name: Native Discovery contracts, ImageIO and independent public API
+        id: discovery
+        if: ${{ !cancelled() && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'discovery') }}
+        run: bash tests/run_discovery.sh --public-control
+      - name: Panel ordering regression
+        id: paneltest
+        if: ${{ !cancelled() && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'discovery') }}
+        run: |
+          c++ -std=c++17 tests/PanelOrderTests.cpp -o "$RUNNER_TEMP/paneltest"
+          "$RUNNER_TEMP/paneltest"
       - name: Real CBZ ZIP PDF selection and relaunch
         id: picker_gate
         if: ${{ (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'picker_gate') && steps.simulator.outcome == 'success' }}
@@ -265,7 +278,7 @@ jobs:
           xcrun simctl uninstall "$SIM_ID" app.pocketjm.reader
       - name: Run offline planning and transfer checks
         id: offline
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'offline') }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'discovery' || steps.selection.outputs.suite == 'offline') }}
         run: |
           python3 -m unittest discover -s tests -v
       - name: Benchmark chapter planning
@@ -285,13 +298,13 @@ jobs:
           python3 tests/benchmark_manifest.py
       - name: Test automatic route selection
         id: routes
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'routes') }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'discovery' || steps.selection.outputs.suite == 'routes') }}
         run: |
           swiftc -parse-as-library -D ROUTE_TEST PocketJM/Routes.swift -o "$RUNNER_TEMP/routes"
           "$RUNNER_TEMP/routes"
       - name: Test scheduler handoffs
         id: window
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'window') }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'discovery' || steps.selection.outputs.suite == 'window') }}
         run: |
           swiftc -parse-as-library PocketJM/TransferWindow.swift tests/TransferWindowTests.swift -o "$RUNNER_TEMP/window"
           "$RUNNER_TEMP/window"
@@ -314,19 +327,19 @@ jobs:
           python3 tests/verify_documents.py Payload/PocketJM.app/Info.plist
       - name: Check source UI text
         id: source
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'source') }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'discovery' || steps.selection.outputs.suite == 'source') }}
         run: |
           if grep -F "站点首页" PocketJM/Source.swift; then exit 1; fi
       - name: Prepare the simulator app for integration or transfers
         id: sim_build
-        if: ${{ !cancelled() && steps.simulator.outcome == 'success' && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'transports' || steps.selection.outputs.suite == 'integration') }}
+        if: ${{ !cancelled() && steps.simulator.outcome == 'success' && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'discovery' || steps.selection.outputs.suite == 'transports' || steps.selection.outputs.suite == 'integration') }}
         run: |
           set -eo pipefail
           xcodebuild -project PocketJM.xcodeproj -scheme PocketJM -configuration Debug -destination "id=$SIM_ID" -derivedDataPath sim ONLY_ACTIVE_ARCH=YES build | tee sim.log
           xcrun simctl bootstatus "$SIM_ID" -b
       - name: Run offline CPython integration on iOS
         id: integration
-        if: ${{ !cancelled() && steps.sim_build.outcome == 'success' && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'integration') }}
+        if: ${{ !cancelled() && steps.sim_build.outcome == 'success' && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'discovery' || steps.selection.outputs.suite == 'integration') }}
         run: |
           set -eo pipefail
           app=app.pocketjm.reader
@@ -359,16 +372,20 @@ jobs:
           grep -E 'testOpenCancelAndReopenPicker.*passed' picker-test.log
       - name: Verify both transports and 10 handoffs on local HTTPS
         id: transports
-        if: ${{ !cancelled() && steps.sim_build.outcome == 'success' && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'transports') }}
+        if: ${{ !cancelled() && steps.sim_build.outcome == 'success' && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'discovery' || steps.selection.outputs.suite == 'transports') }}
         run: bash tests/run_transfers.sh
+      - name: Repeat identical loopback downloads while Discovery processes local fixtures
+        id: simultaneous
+        if: ${{ !cancelled() && steps.transports.outcome == 'success' && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'discovery') }}
+        run: bash tests/run_transfers.sh --with-discovery
       - name: Check shelf, details, reader and image settings
         id: reader_ui
-        if: ${{ !cancelled() && steps.simulator.outcome == 'success' && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'reader_ui') }}
+        if: ${{ !cancelled() && steps.simulator.outcome == 'success' && (steps.selection.outputs.suite == 'all' || steps.selection.outputs.suite == 'discovery' || steps.selection.outputs.suite == 'reader_ui') }}
         run: |
           set -eo pipefail
           xcrun simctl bootstatus "$SIM_ID" -b
           xcodebuild -project PocketJM.xcodeproj -scheme PocketJM -configuration Debug -destination "id=$SIM_ID" -derivedDataPath sim -parallel-testing-enabled NO -only-testing:PickerUITests/ReaderUITests -resultBundlePath ReaderUI.xcresult ONLY_ACTIVE_ARCH=YES test | tee reader-ui.log
-          for method in testScopedCatalogAndBookChoiceBeforeExport testDetailAndReturnToSameShelf testReaderControlsAndDisabledColorMode testDirectoryAndUnreadablePage testReaderVisibilityAndReturn; do
+          for method in testDiscoveryOptInAndPrefillOnly testScopedCatalogAndBookChoiceBeforeExport testDetailAndReturnToSameShelf testReaderControlsAndDisabledColorMode testDirectoryAndUnreadablePage testReaderVisibilityAndReturn; do
             grep -E "$method.*passed" reader-ui.log
           done
       - name: Keep failed picker screenshots, hierarchy and test logs
@@ -399,9 +416,12 @@ jobs:
             printf '| %s | %s |\n' "$1" "$result"
           }
           {
-            echo '### Pocket JM 1.11.0 (25) 分镜排序测试版'
+            echo '### Pocket JM 1.11.0 (26) 发现测试版'
             echo '| 检查项目 | 结果 |'
             echo '| --- | --- |'
+            report '发现服务、图片与独立公开对照' '${{ steps.discovery.outcome }}'
+            report '分镜顺序' '${{ steps.paneltest.outcome }}'
+            report '发现同时运行与十次交接' '${{ steps.simultaneous.outcome }}'
             report 'CBZ、ZIP、PDF 选择、入库及重启' '${{ steps.picker_gate.outcome }}'
             report '离线规划及传输单元测试' '${{ steps.offline.outcome }}'
             report '章节准备基准' '${{ steps.chapters.outcome }}'
